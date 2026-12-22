@@ -23,10 +23,10 @@ def _deploy(kind):
     """Make the master pick up pushed commits right away."""
     out = {}
     if kind == "states":
-        out["fileserver.update"] = salt().runner("fileserver.update", backend="gitfs", _timeout=120)
+        out["fileserver.update"] = salt().runner("fileserver.update", kwarg={"backend": "gitfs"}, timeout=120)
         out["sync_all"] = salt().local_async("*", "saltutil.sync_all").get("jid")
     else:
-        out["git_pillar.update"] = salt().runner("git_pillar.update", _timeout=120)
+        out["git_pillar.update"] = salt().runner("git_pillar.update", timeout=120)
         out["refresh_pillar"] = salt().local_async("*", "saltutil.refresh_pillar").get("jid")
     return out
 

@@ -1,6 +1,6 @@
 from flask import Blueprint, jsonify, render_template
 
-from ..core import api_errors, audit, cache_clear, json_body, login_required, salt
+from ..core import api_errors, audited, cache_clear, json_body, login_required, salt
 from ..salt_utils import keys
 
 bp = Blueprint("keys", __name__)
@@ -20,7 +20,7 @@ def index():
 def api_list():
     k = keys(refresh=True)
     try:
-        fingers = salt().wheel("key.finger", match="*") or {}
+        fingers = salt().wheel("key.finger", kwarg={"match": "*"}) or {}
     except Exception:  # pylint: disable=broad-except
         fingers = {}
     flat = {}
@@ -46,7 +46,7 @@ def api_op(op):
     if op == "reject":
         kwargs["include_accepted"] = True
         kwargs["include_denied"] = True
-    ret = salt().wheel(OPS[op], **kwargs)
-    audit(f"key.{op}", ",".join(names))
+    with audited(f"key.{op}", ",".join(names)):
+        ret = salt().wheel(OPS[op], kwarg=kwargs)
     cache_clear()
     return jsonify(result=ret)

@@ -5,6 +5,7 @@ import logging
 from http.cookiejar import DefaultCookiePolicy
 
 import requests
+from urllib3.exceptions import ReadTimeoutError
 
 log = logging.getLogger(__name__)
 
@@ -84,7 +85,7 @@ class SaltAPI:
         return data.get("return", [])
 
     def local(self, token, tgt, fun, arg=None, kwarg=None, tgt_type="glob",
-              timeout=None, full_return=False, **extra):
+              timeout=None, full_return=False):
         low = {"client": "local", "tgt": tgt, "fun": fun, "tgt_type": tgt_type}
         if arg:
             low["arg"] = arg
@@ -94,18 +95,16 @@ class SaltAPI:
             low["timeout"] = timeout
         if full_return:
             low["full_return"] = True
-        low.update(extra)
         http_timeout = (timeout or self.timeout) + 30
         ret = self.lowstate(token, [low], timeout=http_timeout)
         return ret[0] if ret else {}
 
-    def local_async(self, token, tgt, fun, arg=None, kwarg=None, tgt_type="glob", **extra):
+    def local_async(self, token, tgt, fun, arg=None, kwarg=None, tgt_type="glob"):
         low = {"client": "local_async", "tgt": tgt, "fun": fun, "tgt_type": tgt_type}
         if arg:
             low["arg"] = arg
         if kwarg:
             low["kwarg"] = kwarg
-        low.update(extra)
         ret = self.lowstate(token, [low])
         return ret[0] if ret else {}
 
@@ -122,16 +121,16 @@ class SaltAPI:
                 merged.update(chunk)
         return merged
 
-    def runner(self, token, fun, arg=None, _timeout=None, **kwarg):
+    def runner(self, token, fun, arg=None, kwarg=None, timeout=None):
         low = {"client": "runner", "fun": fun}
         if arg:
             low["arg"] = arg
         if kwarg:
             low["kwarg"] = kwarg
-        ret = self.lowstate(token, [low], timeout=_timeout)
+        ret = self.lowstate(token, [low], timeout=timeout)
         return ret[0] if ret else None
 
-    def runner_async(self, token, fun, arg=None, **kwarg):
+    def runner_async(self, token, fun, arg=None, kwarg=None):
         low = {"client": "runner_async", "fun": fun}
         if arg:
             low["arg"] = arg
@@ -140,12 +139,15 @@ class SaltAPI:
         ret = self.lowstate(token, [low])
         return ret[0] if ret else {}
 
-    def wheel(self, token, fun, arg=None, **kwarg):
-        low = {"client": "wheel", "fun": fun}
+    def wheel(self, token, fun, arg=None, kwarg=None):
+        # the wheel client takes its keyword arguments at the top level of the lowstate: they
+        # must not replace the fields that say what to run and as whom
+        reserved = {"client", "fun", "arg", "token", "eauth", "username", "password"} & set(kwarg or {})
+        if reserved:
+            raise ValueError(f"Reserved argument name: {', '.join(sorted(reserved))}")
+        low = {**(kwarg or {}), "client": "wheel", "fun": fun}
         if arg:
             low["arg"] = arg
-        # the wheel client takes its keyword arguments at the top level of the lowstate
-        low.update(kwarg)
         ret = self.lowstate(token, [low])
         data = (ret[0] if ret else {}).get("data", {})
         if not data.get("success", True):
@@ -154,7 +156,8 @@ class SaltAPI:
 
     # -- event bus ---------------------------------------------------------
     def events(self, token):
-        """Yield decoded events ({"tag":..., "data":...}) from /events."""
+        """Yield decoded events ({"tag":..., "data":...}) from /events; returns when the bus stays
+        silent for a minute, the caller then reconnects."""
         resp = self.http.get(
             f"{self.url}/events",
             headers={"X-Auth-Token": token, "Accept": "text/event-stream"},
@@ -172,5 +175,9 @@ class SaltAPI:
                         yield json.loads(line[5:].strip())
                     except ValueError:
                         continue
+        except requests.ConnectionError as exc:
+            # requests reports a read timeout in the middle of a stream as a ConnectionError
+            if not (exc.args and isinstance(exc.args[0], ReadTimeoutError)):
+                raise
         finally:
             resp.close()

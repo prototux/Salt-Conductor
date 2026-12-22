@@ -1,8 +1,11 @@
 
 from flask import Blueprint, current_app, jsonify, render_template, request
+from psycopg.conninfo import conninfo_to_dict
 
 from .. import db
-from ..core import admin_required, api_errors, audit, bao, cache_clear, json_body, login_required, repo, salt, salt_client
+from ..core import (admin_required, api_errors, audit, bao, cache_clear, json_body, login_required, only_user,
+                    repo, salt, salt_client)
+from ..gitrepo import redact_url
 from ..salt_utils import all_grains, keys
 
 bp = Blueprint("system", __name__)
@@ -23,7 +26,7 @@ def index():
     repos = []
     for name in ("states", "pillar"):
         rp = repo(name)
-        info = {"name": name, "url": rp.url, "workdir": rp.workdir, "ok": False}
+        info = {"name": name, "url": redact_url(rp.url), "workdir": rp.workdir, "ok": False}
         try:
             rp.ensure()
             info.update(ok=True, branch=rp.current_branch(), changes=len(rp.status()),
@@ -32,12 +35,13 @@ def index():
             info["error"] = str(exc)
         repos.append(info)
     sessions = db.query("SELECT id, username, eauth, created_at, last_seen, expires_at, ip FROM conductor_sessions "
-                        "WHERE expires_at > now() ORDER BY last_seen DESC")
+                        "WHERE expires_at > now() AND (%(user)s::text IS NULL OR username = %(user)s) "
+                        "ORDER BY last_seen DESC", {"user": only_user()})
     bao_health = bao().health() if bao().configured else None
     return render_template("system/index.html", page_title="System status", tables=tables, repos=repos,
                            sessions=sessions, bao_health=bao_health, salt_up=salt_client().ping(),
                            db_up=db.available(), settings={
-                               "Salt API": cfg["SALT_API_URL"], "Database": _redact(cfg["DATABASE_URL"]),
+                               "Salt API": cfg["SALT_API_URL"], "Database": _database_label(cfg["DATABASE_URL"]),
                                "OpenBao": cfg["OPENBAO_URL"] or "-", "OpenBao Salt KV path":
                                f"{cfg['OPENBAO_SALT_MOUNT']}/{cfg['OPENBAO_SALT_PREFIX']}",
                                "Repositories dir": cfg["REPO_DIR"], "Auto deploy on push": cfg["GIT_AUTO_DEPLOY"],
@@ -45,19 +49,16 @@ def index():
                            })
 
 
-def _redact(url):
-    if "@" in url and "://" in url:
-        scheme, rest = url.split("://", 1)
-        creds, host = rest.rsplit("@", 1)
-        return f"{scheme}://{creds.split(':')[0]}:***@{host}"
-    return url
+def _database_label(dsn):
+    info = conninfo_to_dict(dsn)
+    return f"{info.get('user', '')}@{info.get('host', '')}:{info.get('port', 5432)}/{info.get('dbname', '')}"
 
 
 @bp.route("/api/system/versions")
 @login_required
 @api_errors
 def api_versions():
-    ret = salt().runner("manage.versions", _timeout=60)
+    ret = salt().runner("manage.versions", timeout=60)
     master = salt().runner("salt.cmd", arg=["test.version"])
     return jsonify(minions=ret, master=master)
 
@@ -81,8 +82,8 @@ def api_maintenance():
         cache_clear()
         n = 0
     elif action == "fileserver_update":
-        salt().runner("fileserver.update", _timeout=120)
-        salt().runner("git_pillar.update", _timeout=120)
+        salt().runner("fileserver.update", timeout=120)
+        salt().runner("git_pillar.update", timeout=120)
         n = 0
     else:
         raise ValueError("Unknown action")
@@ -121,9 +122,10 @@ def search():
                 res["minions"].append({"id": mid, "os": gr.get("osfinger", ""), "ip": ", ".join(gr.get("ipv4", []))})
         res["jobs"] = db.query(
             """SELECT jid, fun, tgt, "user" FROM conductor_jobs
-               WHERE jid LIKE %s OR fun ILIKE %s OR tgt ILIKE %s OR "user" ILIKE %s
+               WHERE (jid LIKE %s OR fun ILIKE %s OR tgt ILIKE %s OR "user" ILIKE %s)
+                 AND (%s::text IS NULL OR "user" = %s)
                ORDER BY jid DESC LIMIT 20""",
-            (f"{q}%", f"%{q}%", f"%{q}%", f"%{q}%"),
+            (f"{q}%", f"%{q}%", f"%{q}%", f"%{q}%", only_user(), only_user()),
         )
         for name in ("states", "pillar"):
             try:

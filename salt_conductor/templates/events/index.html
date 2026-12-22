@@ -4,10 +4,11 @@
     <div class="card-header p-0 border-0">
         <ul class="nav nav-tabs nav-bordered w-100 px-2">
             <li class="nav-item"><a class="nav-link active" data-bs-toggle="tab" href="#live"><i class="ti ti-broadcast me-1"></i>Live stream</a></li>
-            <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#hist" id="hist-tab"><i class="ti ti-history me-1"></i>History (database)</a></li>
+            {% if g.user.is_admin %}<li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#hist" id="hist-tab"><i class="ti ti-history me-1"></i>History (database)</a></li>{% endif %}
         </ul>
     </div>
     <div class="card-body tab-content">
+        {% if not g.user.is_admin %}<p class="text-muted fs-xs"><i class="ti ti-info-circle"></i> Only the events of your own jobs are shown.</p>{% endif %}
         <div class="tab-pane fade show active" id="live">
             <div class="d-flex gap-2 mb-3 flex-wrap align-items-center">
                 <span class="badge badge-soft-dark" id="conn"><i class="ti ti-plug-x"></i> disconnected</span>
@@ -27,7 +28,7 @@
             </div>
             <div class="events-box" id="events"><div class="empty-state"><i class="ti ti-activity"></i>Waiting for events… run something!</div></div>
         </div>
-        <div class="tab-pane fade" id="hist">
+        {% if g.user.is_admin %}<div class="tab-pane fade" id="hist">
             <form class="d-flex gap-2 mb-3" id="hist-form">
                 <input class="form-control form-control-sm font-monospace" style="max-width:280px" name="tag" placeholder="tag prefix / glob">
                 <input class="form-control form-control-sm" style="max-width:280px" name="q" placeholder="search in event data">
@@ -36,7 +37,7 @@
             </form>
             <div id="hist-box" class="events-box"></div>
             <div class="d-flex justify-content-between mt-2"><button class="btn btn-sm btn-light" id="prev">Newer</button><button class="btn btn-sm btn-light" id="next">Older</button></div>
-        </div>
+        </div>{% endif %}
     </div>
 </div>
 {% endblock %}
@@ -77,6 +78,7 @@
     document.querySelectorAll('#presets [data-f]').forEach(b => b.addEventListener('click', () => { document.getElementById('tag-filter').value = b.dataset.f; }));
     connect();
 
+    {% if g.user.is_admin %}
     // history
     let page = 1;
     async function loadHist() {
@@ -94,6 +96,7 @@
     document.getElementById('hist-form').addEventListener('submit', e => { e.preventDefault(); page = 1; loadHist(); });
     document.getElementById('next').addEventListener('click', () => { page++; loadHist(); });
     document.getElementById('prev').addEventListener('click', () => { page = Math.max(1, page - 1); loadHist(); });
+    {% endif %}
 })();
 </script>
 {% endblock %}

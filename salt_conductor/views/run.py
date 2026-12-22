@@ -1,7 +1,7 @@
 from flask import Blueprint, g, jsonify, render_template, request
 
 from .. import db
-from ..core import api_errors, audit, cached, json_body, login_required, salt
+from ..core import api_errors, audit, audited, cached, json_body, login_required, salt
 from ..salt_utils import TARGET_TYPES, keys, minion_status, parse_args
 
 bp = Blueprint("run", __name__)
@@ -34,53 +34,69 @@ def _pick_minion():
     return accepted[0] if accepted else None
 
 
-@bp.route("/api/functions")
-@login_required
-@api_errors
-def api_functions():
-    client = request.args.get("client", "local")
+def _master_docs(kind):
+    """{function: docstring} of every runner or wheel function."""
 
-    def load_exec():
+    def load():
+        docs = salt().runner(f"doc.{kind}")
+        return docs if isinstance(docs, dict) else {}
+
+    return cached(f"doc:{kind}", 600, load, keep_empty=False)
+
+
+def _functions(kind):
+    """Sorted function names; kind is exec, state, runner or wheel."""
+    if kind in ("runner", "wheel"):
+        return sorted(_master_docs(kind))
+
+    def load():
         mid = _pick_minion()
         if not mid:
             return []
-        ret = salt().local(mid, "sys.list_functions", tgt_type="list", timeout=15)
-        return sorted(ret.get(mid) or [])
+        fun = "sys.list_state_functions" if kind == "state" else "sys.list_functions"
+        ret = salt().local(mid, fun, tgt_type="list", timeout=15).get(mid)
+        return sorted(ret) if isinstance(ret, list) else []
 
-    def load_runner():
-        ret = salt().runner("doc.runner")
-        return sorted((ret or {}).keys()) if isinstance(ret, dict) else []
+    # an empty list means that no minion answered: ask again next time
+    return cached(f"funcs:{kind}", 600, load, keep_empty=False)
 
-    def load_wheel():
-        ret = salt().runner("doc.wheel")
-        return sorted((ret or {}).keys()) if isinstance(ret, dict) else []
 
-    if client.startswith("runner"):
-        return jsonify(cached("funcs:runner", 600, load_runner))
-    if client.startswith("wheel"):
-        return jsonify(cached("funcs:wheel", 600, load_wheel))
-    return jsonify(cached("funcs:exec", 600, load_exec))
+def _docs(kind, name):
+    if kind in ("runner", "wheel"):
+        return {k: v for k, v in _master_docs(kind).items() if k == name or k.startswith(name + ".")}
+    mid = _pick_minion()
+    if not mid or not name:
+        return {}
+    fun = "sys.state_doc" if kind == "state" else "sys.doc"
+    return salt().local(mid, fun, arg=[name], tgt_type="list", timeout=15).get(mid) or {}
+
+
+def _kind_arg():
+    """?kind= (documentation page) or ?client= (run form) as a function kind."""
+    kind = request.args.get("kind")
+    if kind is None:
+        client = request.args.get("client", "local")
+        return next((k for k in ("runner", "wheel") if client.startswith(k)), "exec")
+    if kind not in ("exec", "state", "runner", "wheel"):
+        raise ValueError("Unknown kind of function")
+    return kind
+
+
+@bp.route("/api/functions")
+@bp.route("/api/docs/modules")
+@login_required
+@api_errors
+def api_functions():
+    return jsonify(_functions(_kind_arg()))
 
 
 @bp.route("/api/doc")
+@bp.route("/api/docs/doc")
 @login_required
 @api_errors
 def api_doc():
-    fun = request.args.get("fun", "").strip()
-    client = request.args.get("client", "local")
-    if not fun:
-        return jsonify({})
-    if client.startswith("runner"):
-        docs = cached("doc:runner", 600, lambda: salt().runner("doc.runner") or {})
-        return jsonify({k: v for k, v in docs.items() if k == fun or k.startswith(fun + ".")})
-    if client.startswith("wheel"):
-        docs = cached("doc:wheel", 600, lambda: salt().runner("doc.wheel") or {})
-        return jsonify({k: v for k, v in docs.items() if k == fun or k.startswith(fun + ".")})
-    mid = _pick_minion()
-    if not mid:
-        return jsonify({})
-    ret = salt().local(mid, "sys.doc", arg=[fun], tgt_type="list", timeout=15)
-    return jsonify(ret.get(mid) or {})
+    name = request.args.get("fun") or request.args.get("name", "")
+    return jsonify(_docs(_kind_arg(), name.strip()) if name.strip() else {})
 
 
 @bp.route("/api/run", methods=["POST"])
@@ -100,7 +116,7 @@ def api_run():
     timeout = int(body.get("timeout") or 0) or None
     details = {"client": client, "fun": fun, "tgt": tgt, "tgt_type": tgt_type, "arg": arg, "kwarg": kwarg}
     s = salt()
-    try:
+    with audited("run", tgt or fun, details) as details:
         if client == "local":
             if not tgt:
                 raise ValueError("Target is required")
@@ -111,23 +127,18 @@ def api_run():
             out = {"jid": ret.get("jid"), "minions": ret.get("minions", [])}
             details["jid"] = out["jid"]
         elif client == "local_batch":
-            batch = body.get("batch") or "25%"
+            batch = details["batch"] = body.get("batch") or "25%"
             out = {"result": s.local_batch(tgt, fun, batch, arg=arg, kwarg=kwarg, tgt_type=tgt_type, timeout=timeout)}
-            details["batch"] = batch
         elif client == "runner":
-            out = {"result": s.runner(fun, arg=arg, _timeout=max(timeout or 0, 300), **kwarg), "single": True}
+            out = {"result": s.runner(fun, arg=arg, kwarg=kwarg, timeout=max(timeout or 0, 300)), "single": True}
         elif client == "runner_async":
-            ret = s.runner_async(fun, arg=arg, **kwarg)
+            ret = s.runner_async(fun, arg=arg, kwarg=kwarg)
             out = {"jid": ret.get("jid"), "tag": ret.get("tag")}
             details["jid"] = out["jid"]
         elif client == "wheel":
-            out = {"result": s.wheel(fun, arg=arg, **kwarg), "single": True}
+            out = {"result": s.wheel(fun, arg=arg, kwarg=kwarg), "single": True}
         else:
             raise ValueError("Unsupported client")
-    except Exception as exc:
-        audit("run", tgt or fun, dict(details, error=str(exc)), success=False)
-        raise
-    audit("run", tgt or fun, details)
     return jsonify(out)
 
 
@@ -191,9 +202,10 @@ def api_shell():
     kwarg = {"python_shell": True, "cwd": b.get("cwd") or "/root", "timeout": int(b.get("timeout") or 60)}
     if b.get("runas"):
         kwarg["runas"] = b["runas"]
-    ret = salt().local(b.get("tgt"), "cmd.run_all", arg=[cmd], kwarg=kwarg, tgt_type=b.get("tgt_type", "glob"),
-                       timeout=kwarg["timeout"] + 5)
-    audit("shell", b.get("tgt"), {"cmd": cmd, "tgt_type": b.get("tgt_type", "glob")})
+    tgt_type = b.get("tgt_type", "glob")
+    with audited("shell", b.get("tgt"), {"cmd": cmd, "tgt_type": tgt_type}):
+        ret = salt().local(b.get("tgt"), "cmd.run_all", arg=[cmd], kwarg=kwarg, tgt_type=tgt_type,
+                           timeout=kwarg["timeout"] + 5)
     return jsonify(ret)
 
 
@@ -202,40 +214,3 @@ def api_shell():
 @login_required
 def docs():
     return render_template("run/docs.html", page_title="Documentation")
-
-
-@bp.route("/api/docs/modules")
-@login_required
-@api_errors
-def api_modules():
-    kind = request.args.get("kind", "exec")
-
-    def load(k):
-        if k == "runner":
-            return sorted((salt().runner("doc.runner") or {}).keys())
-        if k == "wheel":
-            return sorted((salt().runner("doc.wheel") or {}).keys())
-        if k == "state":
-            mid = _pick_minion()
-            ret = salt().local(mid, "sys.list_state_functions", tgt_type="list", timeout=15)
-            return sorted(ret.get(mid) or [])
-        mid = _pick_minion()
-        ret = salt().local(mid, "sys.list_functions", tgt_type="list", timeout=15)
-        return sorted(ret.get(mid) or [])
-
-    return jsonify(cached(f"docs:list:{kind}", 600, lambda: load(kind)))
-
-
-@bp.route("/api/docs/doc")
-@login_required
-@api_errors
-def api_docs_doc():
-    kind = request.args.get("kind", "exec")
-    name = request.args.get("name", "")
-    if kind in ("runner", "wheel"):
-        docs = cached(f"doc:{kind}", 600, lambda: salt().runner(f"doc.{kind}") or {})
-        return jsonify({k: v for k, v in docs.items() if k == name or k.startswith(name + ".")})
-    mid = _pick_minion()
-    fun = "sys.state_doc" if kind == "state" else "sys.doc"
-    ret = salt().local(mid, fun, arg=[name], tgt_type="list", timeout=15)
-    return jsonify(ret.get(mid) or {})

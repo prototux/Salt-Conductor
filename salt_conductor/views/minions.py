@@ -1,9 +1,9 @@
 from flask import Blueprint, abort, jsonify, render_template, request
 
 from .. import db
-from ..core import api_errors, audit, json_body, login_required, salt
+from ..core import api_errors, audit, audited, cache_clear, json_body, login_required, only_user, salt
 from ..salt_utils import (TARGET_TYPES, all_grains, inventory, keys, last_state_runs, minion_status,
-                          minion_summary, summarize_state)
+                          minion_summary, nodegroups, summarize_state)
 
 bp = Blueprint("minions", __name__)
 
@@ -58,21 +58,7 @@ def api_list():
             row["last_state"] = dict(row["last_state"], time=row["last_state"]["time"].isoformat())
     k = keys()
     return jsonify(minions=rows, pending=k.get("minions_pre", []),
-                   nodegroups=_nodegroups())
-
-
-def _nodegroups():
-    from ..core import cached  # pylint: disable=import-outside-toplevel
-    from ..salt_utils import user_key  # pylint: disable=import-outside-toplevel
-
-    def load():
-        try:
-            ret = salt().runner("salt.cmd", arg=["config.get", "nodegroups"])
-            return ret if isinstance(ret, dict) else {}
-        except Exception:  # pylint: disable=broad-except
-            return {}
-
-    return cached(user_key("nodegroups"), 300, load)
+                   nodegroups=nodegroups())
 
 
 @bp.route("/api/minions/action", methods=["POST"])
@@ -93,11 +79,12 @@ def api_action():
     fun, arg, kwarg = ACTIONS[action]
     long_running = fun.startswith("state.") or action == "sync_all"
     if long_running or body.get("async"):
-        ret = salt().local_async(tgt, fun, arg=arg, kwarg=kwarg, tgt_type=tgt_type)
-        audit(f"minion.{action}", tgt, {"jid": ret.get("jid"), "tgt_type": tgt_type})
+        with audited(f"minion.{action}", tgt, {"tgt_type": tgt_type}) as details:
+            ret = salt().local_async(tgt, fun, arg=arg, kwarg=kwarg, tgt_type=tgt_type)
+            details["jid"] = ret.get("jid")
         return jsonify(jid=ret.get("jid"), minions=ret.get("minions", []), fun=fun)
-    ret = salt().local(tgt, fun, arg=arg, kwarg=kwarg, tgt_type=tgt_type, timeout=15)
-    audit(f"minion.{action}", tgt, {"tgt_type": tgt_type})
+    with audited(f"minion.{action}", tgt, {"tgt_type": tgt_type}):
+        ret = salt().local(tgt, fun, arg=arg, kwarg=kwarg, tgt_type=tgt_type, timeout=15)
     return jsonify(result=ret, fun=fun)
 
 
@@ -114,12 +101,12 @@ def detail(mid):
     last = last_state_runs().get(mid)
     jobs = db.query(
         """
-        SELECT r.jid, r.fun, CASE WHEN r.ok THEN 'true' ELSE 'false' END AS success, r.alter_time,
-               j.load->>'user' AS "user"
-        FROM conductor_returns r LEFT JOIN jids j ON j.jid = r.jid
-        WHERE r.id = %s ORDER BY r.alter_time DESC LIMIT 25
+        SELECT r.jid, r.fun, CASE WHEN r.ok THEN 'true' ELSE 'false' END AS success, r.alter_time, j."user"
+        FROM conductor_returns r LEFT JOIN conductor_jobs j ON j.jid = r.jid
+        WHERE r.id = %(mid)s AND (%(user)s::text IS NULL OR j."user" = %(user)s)
+        ORDER BY r.alter_time DESC LIMIT 25
         """,
-        (mid,),
+        {"mid": mid, "user": only_user()},
     )
     db_pillar = db.query("SELECT id, target, tgt_type, key, priority, enabled FROM conductor_pillar ORDER BY priority, id")
     return render_template("minions/detail.html", page_title=mid, mid=mid, key_state=state, grains=grains,
@@ -179,13 +166,11 @@ def api_grain_set(mid):
     if not key:
         raise ValueError("Grain name required")
     if body.get("delete"):
-        ret = salt().local(mid, "grains.delkey", arg=[key], tgt_type="list", kwarg={"force": True})
-        audit("grain.delete", mid, {"key": key})
+        with audited("grain.delete", mid, {"key": key}):
+            ret = salt().local(mid, "grains.delkey", arg=[key], tgt_type="list", kwarg={"force": True})
     else:
-        ret = salt().local(mid, "grains.setval", arg=[key, body.get("value")], tgt_type="list")
-        audit("grain.set", mid, {"key": key, "value": body.get("value")})
-    from ..core import cache_clear  # pylint: disable=import-outside-toplevel
-
+        with audited("grain.set", mid, {"key": key, "value": body.get("value")}):
+            ret = salt().local(mid, "grains.setval", arg=[key, body.get("value")], tgt_type="list")
     cache_clear("grains:")
     return jsonify(result=ret.get(mid))
 
@@ -198,8 +183,8 @@ def api_service(mid):
     name, op = body.get("name"), body.get("op")
     if op not in ("start", "stop", "restart", "enable", "disable"):
         raise ValueError("Invalid operation")
-    ret = salt().local(mid, f"service.{op}", arg=[name], tgt_type="list", timeout=30)
-    audit(f"service.{op}", mid, {"service": name})
+    with audited(f"service.{op}", mid, {"service": name}):
+        ret = salt().local(mid, f"service.{op}", arg=[name], tgt_type="list", timeout=30)
     return jsonify(result=ret.get(mid))
 
 
@@ -212,11 +197,12 @@ def api_pkg(mid):
     if op not in ("install", "remove", "upgrade"):
         raise ValueError("Invalid operation")
     if op == "upgrade":
-        ret = salt().local_async(mid, "pkg.upgrade", tgt_type="list")
-        audit("pkg.upgrade", mid, {"jid": ret.get("jid")})
+        with audited("pkg.upgrade", mid) as details:
+            ret = salt().local_async(mid, "pkg.upgrade", tgt_type="list")
+            details["jid"] = ret.get("jid")
         return jsonify(jid=ret.get("jid"))
-    ret = salt().local(mid, f"pkg.{op}", arg=[name], tgt_type="list", timeout=120)
-    audit(f"pkg.{op}", mid, {"pkg": name})
+    with audited(f"pkg.{op}", mid, {"pkg": name}):
+        ret = salt().local(mid, f"pkg.{op}", arg=[name], tgt_type="list", timeout=120)
     return jsonify(result=ret.get(mid))
 
 
@@ -225,10 +211,12 @@ def api_pkg(mid):
 @api_errors
 def api_last_state(mid):
     row = db.query_one(
-        """SELECT jid, fun, return, alter_time, full_ret->'fun_args' AS fun_args FROM salt_returns
-           WHERE id = %s AND fun IN ('state.apply', 'state.test', 'state.highstate', 'state.sls')
-           ORDER BY alter_time DESC LIMIT 1""",
-        (mid,),
+        """SELECT r.jid, r.fun, r.return, r.alter_time, r.full_ret->'fun_args' AS fun_args
+           FROM salt_returns r LEFT JOIN conductor_jobs j ON j.jid = r.jid
+           WHERE r.id = %(mid)s AND r.fun IN ('state.apply', 'state.test', 'state.highstate', 'state.sls')
+             AND (%(user)s::text IS NULL OR j."user" = %(user)s)
+           ORDER BY r.alter_time DESC LIMIT 1""",
+        {"mid": mid, "user": only_user()},
     )
     if not row:
         return jsonify(None)

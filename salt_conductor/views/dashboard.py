@@ -3,8 +3,8 @@ from collections import Counter
 from flask import Blueprint, jsonify, render_template
 
 from .. import db
-from ..core import api_errors, bao, login_required, salt_client
-from ..salt_utils import all_grains, keys, last_state_runs, minion_status
+from ..core import api_errors, bao, login_required, only_user, salt_client
+from ..salt_utils import INTERNAL_FUNS, all_grains, compliance_state, keys, last_state_runs, minion_status
 
 bp = Blueprint("dashboard", __name__)
 
@@ -19,6 +19,7 @@ def _safe(fn, default):
 @bp.route("/")
 @login_required
 def index():
+    scope = {"user": only_user(), "internal": INTERNAL_FUNS}
     stats = _safe(lambda: db.query_one(
         """
         SELECT
@@ -36,23 +37,19 @@ def index():
         SELECT j.jid, j.fun, j.tgt, j."user",
                count(r.id) AS returned, count(r.id) FILTER (WHERE NOT r.ok) AS failed
         FROM conductor_jobs j LEFT JOIN conductor_returns r ON r.jid = j.jid
-        WHERE j.fun NOT IN ('saltutil.find_job') AND j.fun NOT LIKE 'runner.vault.%%'
-          AND j.fun NOT IN ('runner.manage.status', 'runner.cache.grains', 'wheel.key.list_all',
-                            'runner.jobs.active', 'wheel.key.finger', 'runner.salt.cmd', 'runner.doc.runner',
-                            'runner.doc.wheel', 'sys.list_functions', 'test.true', 'match.glob', 'match.list',
-                            'match.compound', 'match.grain', 'match.pillar', 'match.pcre')
+        WHERE j.fun <> ALL(%(internal)s) AND (%(user)s::text IS NULL OR j."user" = %(user)s)
         GROUP BY j.jid, j.fun, j.tgt, j."user" ORDER BY j.jid DESC LIMIT 8
-        """
+        """, scope
     ), [])
     audit_rows = _safe(lambda: db.query(
-        "SELECT ts, username, action, target, success FROM conductor_audit ORDER BY ts DESC LIMIT 7"), [])
+        "SELECT ts, username, action, target, success FROM conductor_audit "
+        "WHERE %(user)s::text IS NULL OR username = %(user)s ORDER BY ts DESC LIMIT 7", scope), [])
     top_funcs = _safe(lambda: db.query(
         """
         SELECT fun, count(*) AS n FROM salt_returns
-        WHERE alter_time > now() - interval '7 days' AND fun NOT LIKE 'runner.vault.%%'
-          AND fun NOT IN ('saltutil.find_job', 'runner.manage.status', 'runner.cache.grains', 'wheel.key.list_all', 'runner.jobs.active')
+        WHERE alter_time > now() - interval '7 days' AND fun <> ALL(%(internal)s)
         GROUP BY fun ORDER BY n DESC LIMIT 8
-        """
+        """, scope
     ), [])
     return render_template("dashboard.html", page_title="Dashboard", stats=stats or {},
                            recent_jobs=recent_jobs, audit_rows=audit_rows, top_funcs=top_funcs)
@@ -68,17 +65,8 @@ def summary():
     runs = last_state_runs()
     accepted = k.get("minions", [])
 
-    compliance = {"compliant": 0, "drift": 0, "failed": 0, "never": 0}
-    for mid in accepted:
-        s = runs.get(mid)
-        if not s:
-            compliance["never"] += 1
-        elif s["failed"]:
-            compliance["failed"] += 1
-        elif s["pending"]:
-            compliance["drift"] += 1
-        else:
-            compliance["compliant"] += 1
+    states = Counter(compliance_state(runs.get(mid)) for mid in accepted)
+    compliance = {k: states[k] for k in ("compliant", "drift", "failed", "never")}
 
     os_counter = Counter(g.get("osfinger") or g.get("os", "unknown") for g in grains.values())
     ver_counter = Counter(g.get("saltversion", "?") for g in grains.values())

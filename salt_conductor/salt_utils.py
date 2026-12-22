@@ -2,12 +2,13 @@
 
 import re
 import shlex
+from datetime import datetime
 
 import yaml
-from flask import current_app, g
+from flask import current_app
 
 from . import db
-from .core import cached, salt
+from .core import cache_clear, cached, only_user, salt, user_key
 from .saltapi import SaltAPIError
 
 TARGET_TYPES = [
@@ -22,8 +23,17 @@ TARGET_TYPES = [
     ("ipcidr", "IP / CIDR"),
 ]
 
-STATE_FUNCS = ("state.apply", "state.test", "state.highstate", "state.sls", "state.sls_id", "state.single",
-               "state.top", "state.orchestrate", "runner.state.orchestrate", "state.orch")
+# Calls that Salt Conductor and Salt make for their own needs: noise in the job history
+INTERNAL_FUNS = [
+    "saltutil.find_job", "sys.list_functions", "sys.doc", "test.true",
+    "match.compound", "match.glob", "match.grain", "match.grain_pcre", "match.ipcidr", "match.list",
+    "match.pcre", "match.pillar",
+    "runner.cache.grains", "runner.doc.runner", "runner.doc.wheel", "runner.jobs.active", "runner.jobs.list_jobs",
+    "runner.manage.status", "runner.salt.cmd",
+    "runner.vault.generate_new_token", "runner.vault.generate_secret_id", "runner.vault.get_config",
+    "runner.vault.get_config_new", "runner.vault.show_policies",
+    "wheel.key.finger", "wheel.key.list_all",
+]
 
 
 # ---------------------------------------------------------------------------
@@ -62,10 +72,6 @@ def parse_args(text):
 # ---------------------------------------------------------------------------
 # minions / keys / grains
 # ---------------------------------------------------------------------------
-def user_key(name):
-    return f"{name}:{g.user['username']}"
-
-
 def keys(refresh=False):
     def load():
         try:
@@ -78,8 +84,6 @@ def keys(refresh=False):
                 return {"minions": [], "restricted": True}
 
     if refresh:
-        from .core import cache_clear  # pylint: disable=import-outside-toplevel
-
         cache_clear(user_key("keys"))
     return cached(user_key("keys"), 15, load)
 
@@ -89,7 +93,7 @@ def minion_status(refresh=False):
 
     def load():
         try:
-            ret = salt().runner("manage.status", _timeout=30, timeout=3, gather_job_timeout=5)
+            ret = salt().runner("manage.status", kwarg={"timeout": 3, "gather_job_timeout": 5}, timeout=30)
         except Exception:  # pylint: disable=broad-except
             ret = None
         if not isinstance(ret, dict):
@@ -97,8 +101,6 @@ def minion_status(refresh=False):
         return {"up": sorted(ret.get("up", [])), "down": sorted(ret.get("down", []))}
 
     if refresh:
-        from .core import cache_clear  # pylint: disable=import-outside-toplevel
-
         cache_clear(user_key("status"))
     return cached(user_key("status"), current_app.config["STATUS_CACHE_SECONDS"], load)
 
@@ -107,14 +109,25 @@ def all_grains(refresh=False):
     """Grains of every accepted minion from the master's cache (no minion round-trip)."""
 
     def load():
-        ret = salt().runner("cache.grains", tgt="*")
+        ret = salt().runner("cache.grains", kwarg={"tgt": "*"})
         return ret if isinstance(ret, dict) else {}
 
     if refresh:
-        from .core import cache_clear  # pylint: disable=import-outside-toplevel
-
         cache_clear(user_key("grains"))
     return cached(user_key("grains"), 60, load)
+
+
+def nodegroups():
+    """Nodegroups of the master configuration ({} when the user may not read it)."""
+
+    def load():
+        try:
+            ret = salt().runner("salt.cmd", arg=["config.get", "nodegroups"])
+        except SaltAPIError:
+            return {}
+        return ret if isinstance(ret, dict) else {}
+
+    return cached(user_key("nodegroups"), 300, load)
 
 
 def minion_summary(grains):
@@ -195,24 +208,35 @@ def summarize_state(ret):
 
 
 def last_state_runs():
-    """Latest top-file state run (state.apply / state.test / state.highstate) per minion."""
+    """Latest top-file state run (state.apply / state.test / state.highstate) per minion.
+
+    "state.apply nginx" is left out: it says nothing about the rest of the top file.
+    """
 
     def load():
-        try:
-            rows = db.query(
-                """
-                SELECT DISTINCT ON (r.id) r.id, r.jid, r.fun, r.return, r.alter_time,
-                       r.full_ret -> 'fun_args' AS fun_args, r.success
-                FROM salt_returns r
-                WHERE r.fun IN ('state.apply', 'state.test', 'state.highstate')
-                ORDER BY r.id, r.alter_time DESC
-                """
-            )
-        except Exception:  # pylint: disable=broad-except
-            return {}
+        rows = db.query(
+            r"""
+            SELECT DISTINCT ON (r.id) r.id, r.jid, r.fun, r.return, r.alter_time,
+                   r.full_ret -> 'fun_args' AS fun_args
+            FROM salt_returns r
+            WHERE r.fun IN ('state.apply', 'state.test', 'state.highstate')
+              AND NOT EXISTS (
+                SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.full_ret -> 'fun_args') = 'array'
+                                                        THEN r.full_ret -> 'fun_args' ELSE '[]' END) a
+                WHERE jsonb_typeof(a) = 'array'
+                   OR (jsonb_typeof(a) = 'object' AND coalesce(a ->> 'mods', '') <> '')
+                   OR (jsonb_typeof(a) = 'string' AND a #>> '{}' <> ''
+                       AND (a #>> '{}' !~ '^[A-Za-z_]\w*=' OR a #>> '{}' ~ '^mods=.')))
+            ORDER BY r.id, r.alter_time DESC
+            """
+        )
         out = {}
         for row in rows:
             summ = summarize_state(row["return"])
+            if not summ["total"]:
+                # an error message or nothing at all: the states did not run
+                summ.update(total=1, failed=1)
+            summ.pop("errors", None)  # shown to every user, and rendering errors can quote the pillar
             fun_args = row["fun_args"] or []
             test = row["fun"] == "state.test" or any(
                 (isinstance(a, dict) and a.get("test") in (True, "True", "true"))
@@ -226,12 +250,19 @@ def last_state_runs():
     return cached("last_state_runs", 10, load)
 
 
+def compliance_state(run):
+    """Classify an entry of last_state_runs(): never, failed, drift or compliant."""
+    if not run:
+        return "never"
+    if run["failed"]:
+        return "failed"
+    return "drift" if run["pending"] else "compliant"
+
+
 # ---------------------------------------------------------------------------
 # jobs (pgjsonb job cache)
 # ---------------------------------------------------------------------------
 def jid_to_datetime(jid):
-    from datetime import datetime  # pylint: disable=import-outside-toplevel
-
     try:
         return datetime.strptime(str(jid)[:20], "%Y%m%d%H%M%S%f")
     except ValueError:
@@ -240,6 +271,9 @@ def jid_to_datetime(jid):
 
 def job_list(filters, limit=50, offset=0):
     where, params = ["TRUE"], []
+    if only_user():
+        where.append("j.\"user\" = %s")
+        params.append(only_user())
     if filters.get("fun"):
         where.append("j.fun ILIKE %s")
         params.append(f"%{filters['fun']}%")
@@ -256,15 +290,8 @@ def job_list(filters, limit=50, offset=0):
         where.append("j.jid LIKE %s")
         params.append(f"{filters['jid']}%")
     if not filters.get("show_internal"):
-        where.append(
-            "coalesce(j.fun,'') NOT IN ('saltutil.find_job', 'runner.jobs.list_jobs', "
-            "'runner.vault.get_config', 'runner.vault.generate_new_token', 'runner.vault.get_config_new', "
-            "'runner.manage.status', 'runner.cache.grains', 'runner.jobs.active', 'wheel.key.list_all', "
-            "'runner.vault.generate_secret_id', 'runner.vault.show_policies', 'wheel.key.finger', "
-            "'runner.salt.cmd', 'runner.doc.runner', 'runner.doc.wheel', 'sys.list_functions', 'sys.doc', "
-            "'test.true', 'match.glob', 'match.list', 'match.compound', 'match.grain', 'match.pillar', "
-            "'match.pcre', 'match.grain_pcre', 'match.ipcidr', 'wheel.key.list_all')"
-        )
+        where.append("coalesce(j.fun, '') <> ALL(%s)")
+        params.append(INTERNAL_FUNS)
     having = ""
     if filters.get("status") == "failed":
         having = "HAVING count(r.id) FILTER (WHERE NOT r.ok) > 0"
@@ -296,7 +323,10 @@ def job_list(filters, limit=50, offset=0):
 
 
 def job_detail(jid):
+    """(load, returns) of a job; (None, []) when it doesn't exist or isn't the user's."""
     row = db.query_one("SELECT * FROM conductor_jobs WHERE jid = %s", (jid,))
+    if only_user() and (not row or row["user"] != only_user()):
+        return None, []
     load = None
     if row:
         load = dict(row["load"] or {})
