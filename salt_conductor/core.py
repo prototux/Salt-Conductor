@@ -1,5 +1,6 @@
 """Request-scoped helpers: authentication, CSRF, auditing, caching, service clients."""
 
+import contextlib
 import functools
 import hmac
 import secrets
@@ -7,11 +8,12 @@ import threading
 import time
 from datetime import datetime, timezone
 
+import psycopg
 from flask import abort, current_app, g, jsonify, redirect, request, session, url_for
 
 from . import db
-from .gitrepo import GitRepo
-from .openbao import OpenBao
+from .gitrepo import GitError, GitRepo
+from .openbao import OpenBao, OpenBaoError
 from .saltapi import SaltAPI, SaltAPIError, SaltAuthError
 
 
@@ -72,15 +74,16 @@ _cache = {}
 _cache_lock = threading.Lock()
 
 
-def cached(key, ttl, producer):
+def cached(key, ttl, producer, keep_empty=True):
     now = time.time()
     with _cache_lock:
         hit = _cache.get(key)
         if hit and hit[0] > now:
             return hit[1]
     value = producer()
-    with _cache_lock:
-        _cache[key] = (now + ttl, value)
+    if value or keep_empty:
+        with _cache_lock:
+            _cache[key] = (now + ttl, value)
     return value
 
 
@@ -124,14 +127,11 @@ def load_user():
     sid = session.get("sid")
     if not sid:
         return
-    try:
-        row = db.query_one(
-            "UPDATE conductor_sessions SET last_seen = now() WHERE id = %s AND expires_at > now() "
-            "RETURNING id, username, eauth, salt_token, perms, expires_at, created_at",
-            (sid,),
-        )
-    except Exception:  # pylint: disable=broad-except
-        row = None
+    row = db.query_one(
+        "UPDATE conductor_sessions SET last_seen = now() WHERE id = %s AND expires_at > now() "
+        "RETURNING id, username, eauth, salt_token, perms, expires_at, created_at",
+        (sid,),
+    )
     if row:
         g.user = row
         g.user["is_admin"] = _is_admin(row["perms"])
@@ -140,6 +140,21 @@ def load_user():
 def _is_admin(perms):
     flat = [p for p in perms if isinstance(p, str)]
     return ".*" in flat and "@wheel" in flat and "@runner" in flat
+
+
+def user_key(name):
+    """Cache key for data that depends on the user's rights: the same name can exist in several
+    eauth backends, with different ACLs."""
+    return f"{name}:{g.user['eauth']}:{g.user['username']}"
+
+
+def only_user():
+    """Name to filter shared history (jobs, audit) on, or None for administrators, who see all of it.
+
+    The job cache holds the results of everybody's commands, revealed pillars included, and
+    reading it from PostgreSQL bypasses Salt's external_auth.
+    """
+    return None if g.user["is_admin"] else g.user["username"]
 
 
 def wants_json():
@@ -186,7 +201,7 @@ def check_csrf():
     if request.endpoint == "static":
         return
     sent = request.headers.get("X-CSRF-Token") or request.form.get("csrf_token", "")
-    if not sent or not hmac.compare_digest(sent, session.get("csrf", "")):
+    if not sent or not hmac.compare_digest(sent.encode(), session.get("csrf", "").encode()):
         if wants_json():
             return jsonify(error="CSRF token missing or invalid"), 400
         abort(400, "CSRF token missing or invalid")
@@ -208,6 +223,30 @@ def audit(action, target="", details=None, success=True):
         current_app.logger.exception("audit write failed")
 
 
+@contextlib.contextmanager
+def audited(action, target="", details=None):
+    """Audit the block, whether it succeeds or raises.
+
+    A command that timed out may still have run on the minions, so failures matter as much as
+    successes. The block receives the details dict and can add to it (a job ID for instance).
+    """
+    details = dict(details or {})
+    try:
+        yield details
+    except Exception as exc:
+        audit(action, target, dict(details, error=str(exc)[:500]), success=False)
+        raise
+    audit(action, target, details)
+
+
+# ---------------------------------------------------------------------------
+# request helpers
+# ---------------------------------------------------------------------------
+def page_arg():
+    """The ?page= parameter; anything invalid is page 1."""
+    return min(max(request.args.get("page", 1, type=int), 1), 1_000_000)
+
+
 # ---------------------------------------------------------------------------
 # JSON API helpers
 # ---------------------------------------------------------------------------
@@ -216,9 +255,6 @@ def api_errors(view):
 
     @functools.wraps(view)
     def wrapper(*args, **kwargs):
-        from .gitrepo import GitError  # pylint: disable=import-outside-toplevel
-        from .openbao import OpenBaoError  # pylint: disable=import-outside-toplevel
-
         try:
             return view(*args, **kwargs)
         except SaltAuthError as exc:
@@ -228,10 +264,8 @@ def api_errors(view):
             return jsonify(error=str(exc), relogin=True), 401
         except (SaltAPIError, GitError, OpenBaoError) as exc:
             status = getattr(exc, "status", None) or 502
-            if isinstance(exc, GitError):
-                status = 400
             return jsonify(error=str(exc)), status if 400 <= status < 600 else 502
-        except ValueError as exc:
+        except (ValueError, psycopg.DataError) as exc:  # DataError: e.g. a number too big for its column
             return jsonify(error=str(exc)), 400
 
     return wrapper
