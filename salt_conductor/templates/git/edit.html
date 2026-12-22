@@ -85,7 +85,8 @@
 <script src="{{ url_for('static', filename='vendor/codemirror/mode/javascript.js') }}"></script>
 <script nonce="{{ csp_nonce() }}">
 (function () {
-    const PATH = {{ path|tojson }};
+    const PATH = {{ path|tojson }}, BRANCH = {{ branch|tojson }};
+    let version = {{ version|tojson }};  // of the file as opened: the server refuses to overwrite another one
     // YAML + Jinja overlay for .sls / templates
     CodeMirror.defineMode('sls', config => CodeMirror.overlayMode(CodeMirror.getMode(config, 'yaml'), CodeMirror.getMode(config, 'jinja2')));
     const ext = (PATH.split('.').pop() || '').toLowerCase();
@@ -110,7 +111,8 @@
         const btn = document.getElementById(commit ? 'commit-go' : 'save-btn');
         SW.busy(btn, true);
         try {
-            const res = await SW.api(GIT_API + '/save', { body: { path: PATH, content: cm.getValue(), commit, message } });
+            const res = await SW.api(GIT_API + '/save', { body: { path: PATH, content: cm.getValue(), commit, message, branch: BRANCH, version } });
+            version = res.version;
             showWarnings(res.warnings);
             setDirty(false);
             if (commit) {

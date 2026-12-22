@@ -1,13 +1,14 @@
 """File browser / editor / history for the git repositories behind gitfs and git_pillar."""
 
+import functools
 import os
 import re
 
 import yaml
 from flask import Blueprint, current_app, flash, g, jsonify, redirect, render_template, request, url_for
 
-from ..core import admin_required, api_errors, audit, json_body, login_required, repo, salt
-from ..gitrepo import TEXT_EXTENSIONS, GitError
+from ..core import admin_required, api_errors, audit, audited, json_body, login_required, page_arg, repo, salt
+from ..gitrepo import TEXT_EXTENSIONS, GitError, redact_url
 from ..salt_utils import TARGET_TYPES, keys
 
 JINJA_RE = re.compile(r"{[{%#]")
@@ -61,19 +62,19 @@ def make_blueprint(kind):
         ahead, behind = rp.ahead_behind()
         return {
             "kind": kind, "title": title, "branch": rp.current_branch(), "branches": rp.branches(),
-            "changes": rp.status(), "ahead": ahead, "behind": behind, "remote": rp.url,
+            "changes": rp.status(), "ahead": ahead, "behind": behind, "remote": redact_url(rp.url),
         }
 
     def guard(fn):
         """Render a friendly page when the repository isn't reachable."""
 
+        @functools.wraps(fn)
         def wrapper(*args, **kwargs):
             try:
                 return fn(*args, **kwargs)
             except GitError as exc:
                 return render_template("git/error.html", page_title=title, kind=kind, error=str(exc)), 500
 
-        wrapper.__name__ = fn.__name__
         return wrapper
 
     # -- pages ---------------------------------------------------------------
@@ -109,10 +110,12 @@ def make_blueprint(kind):
         path = request.args.get("path", "").strip("/")
         new = request.args.get("new") == "1"
         content = ""
+        # read before the content: a change in between then refuses the save instead of being lost
+        version = "" if new else rp.version(path)
         if not new:
             content = rp.read(path)
             if content is None:
-                flash("Binary files cannot be edited in the browser.", "warning")
+                flash("Only UTF-8 text files can be edited in the browser.", "warning")
                 return redirect(url_for(f"{kind}.browse", path=os.path.dirname(path)))
         sls = None
         if kind == "states" and path.endswith(".sls") and not path.startswith("_"):
@@ -120,7 +123,7 @@ def make_blueprint(kind):
             if sls.endswith(".init"):
                 sls = sls[:-5]
         history = [] if new else rp.log(path=path, limit=15)
-        return render_template("git/edit.html", page_title=title, path=path, content=content, new=new, sls=sls,
+        return render_template("git/edit.html", page_title=title, path=path, content=content, version=version, new=new, sls=sls,
                                history=history, minions=keys().get("minions", []), target_types=TARGET_TYPES,
                                **common_ctx(rp))
 
@@ -137,7 +140,7 @@ def make_blueprint(kind):
     @guard
     def history():
         rp = r()
-        page = max(int(request.args.get("page", 1) or 1), 1)
+        page = page_arg()
         path = request.args.get("path") or None
         commits = rp.log(path=path, limit=30, skip=(page - 1) * 30)
         return render_template("git/history.html", page_title=f"{title} - history", commits=commits, page=page,
@@ -180,13 +183,16 @@ def make_blueprint(kind):
         b = json_body()
         path = (b.get("path") or "").strip("/")
         content = b.get("content", "")
+        branch, version = b.get("branch"), b.get("version")
+        if branch is None or version is None:
+            raise ValueError("The branch and version of the edited file are required")
         warnings = _validate(path, content)
-        rel = rp.write(path, content)
+        rel, version = rp.write(path, content, branch, version)
         audit(f"git.{kind}.save", rel)
-        out = {"path": rel, "warnings": warnings}
+        out = {"path": rel, "warnings": warnings, "version": version}
         if b.get("commit"):
             name, email = _author()
-            sha = rp.commit(b.get("message") or f"Update {rel}", name, email, paths=[rel])
+            sha = rp.commit(b.get("message") or f"Update {rel}", name, email, branch, paths=[rel])
             out["sha"] = sha
             audit(f"git.{kind}.commit", sha, {"message": b.get("message"), "paths": [rel]})
             out.update(_push_and_deploy(rp, kind, current_app.config["GIT_AUTO_DEPLOY"]))
@@ -231,8 +237,10 @@ def make_blueprint(kind):
     def api_commit():
         rp = r()
         b = json_body()
+        if not b.get("branch"):
+            raise ValueError("The branch to commit to is required")
         name, email = _author()
-        sha = rp.commit(b.get("message", ""), name, email, paths=b.get("paths") or None)
+        sha = rp.commit(b.get("message", ""), name, email, b["branch"], paths=b.get("paths") or None)
         audit(f"git.{kind}.commit", sha, {"message": b.get("message"), "paths": b.get("paths")})
         out = {"sha": sha}
         if b.get("push", True):
@@ -258,8 +266,8 @@ def make_blueprint(kind):
     @admin_required
     @api_errors
     def api_pull():
-        out = r().pull()
-        audit(f"git.{kind}.pull", "")
+        with audited(f"git.{kind}.pull"):
+            out = r().pull()
         return jsonify(output=out)
 
     @bp.route("/api/push", methods=["POST"])
@@ -267,8 +275,8 @@ def make_blueprint(kind):
     @api_errors
     def api_push():
         rp = r()
-        rp.push()
-        audit(f"git.{kind}.push", rp.current_branch())
+        with audited(f"git.{kind}.push", rp.current_branch()):
+            rp.push()
         out = {"pushed": True}
         if current_app.config["GIT_AUTO_DEPLOY"]:
             out["deploy"] = _deploy(kind)
@@ -278,8 +286,8 @@ def make_blueprint(kind):
     @admin_required
     @api_errors
     def api_deploy():
-        out = _deploy(kind)
-        audit(f"git.{kind}.deploy", "")
+        with audited(f"git.{kind}.deploy"):
+            out = _deploy(kind)
         return jsonify(out)
 
     @bp.route("/api/checkout", methods=["POST"])
@@ -369,12 +377,14 @@ def _validate(path, content):
 def _parse_top(data):
     """Flatten a top file into rows {env, target, match, states}."""
     rows = []
-    for env, targets in (data or {}).items():
+    if not isinstance(data, dict):
+        return rows
+    for env, targets in data.items():
         if not isinstance(targets, dict):
             continue
         for tgt, items in targets.items():
             match, states = "glob", []
-            for item in items or []:
+            for item in items if isinstance(items, list) else []:
                 if isinstance(item, dict):
                     if "match" in item:
                         match = item["match"]

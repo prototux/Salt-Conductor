@@ -50,7 +50,7 @@
         if (!paths.length) return SW.toast('Select at least one file', 'warning');
         SW.busy(e.currentTarget, true);
         try {
-            const r = await SW.api(GIT_API + '/commit', { body: { message, paths, push: document.getElementById('push').checked, deploy: document.getElementById('deploy').checked } });
+            const r = await SW.api(GIT_API + '/commit', { body: { message, paths, branch: {{ branch|tojson }}, push: document.getElementById('push').checked, deploy: document.getElementById('deploy').checked } });
             if (r.push_error) SW.toast(`Committed ${r.sha.slice(0, 8)} locally but push failed: ${r.push_error}`, 'danger', 10000);
             else SW.toast(`Committed ${r.sha.slice(0, 8)}${r.pushed ? ', pushed' : ''}${r.deploy ? ' and deployed' : ''}`);
             setTimeout(() => location = '{{ url_for(kind ~ ".history") }}', 700);
