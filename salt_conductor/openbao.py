@@ -1,5 +1,7 @@
 """Minimal OpenBao / HashiCorp Vault HTTP client (KV v1/v2 + ACL policies)."""
 
+from urllib.parse import quote
+
 import requests
 
 
@@ -24,18 +26,19 @@ class OpenBao:
         return bool(self.url and self.token)
 
     def _req(self, method, path, **kwargs):
+        """Reads of a missing path return None; a write that gets a 404 (no such mount) is an error."""
         try:
-            resp = self.http.request(method, f"{self.url}/v1/{path.lstrip('/')}", timeout=10, **kwargs)
+            resp = self.http.request(method, f"{self.url}/v1/{quote(path.lstrip('/'))}", timeout=10, **kwargs)
         except requests.RequestException as exc:
             raise OpenBaoError(f"OpenBao unreachable: {exc}") from exc
-        if resp.status_code == 404:
+        if resp.status_code == 404 and method in ("GET", "LIST"):
             return None
         if resp.status_code >= 400:
             try:
-                errors = "; ".join(resp.json().get("errors", [])) or resp.text
+                errors = "; ".join(resp.json().get("errors") or [])
             except ValueError:
                 errors = resp.text
-            raise OpenBaoError(errors or f"HTTP {resp.status_code}", resp.status_code)
+            raise OpenBaoError(errors or f"OpenBao answered HTTP {resp.status_code}", resp.status_code)
         if resp.status_code == 204 or not resp.content:
             return {}
         return resp.json()
@@ -75,6 +78,8 @@ class OpenBao:
         return self._mount_cache
 
     def _is_v2(self, mount):
+        if mount not in self.kv_mounts():
+            self._mount_cache = None  # maybe created since the list was read
         return self.kv_mounts().get(mount, {}).get("version") == "2"
 
     # -- KV -----------------------------------------------------------------

@@ -65,8 +65,14 @@
         tr.innerHTML = `<td><input class="form-control form-control-sm font-monospace k" value="${SW.esc(k)}"></td>
             <td><input class="form-control form-control-sm font-monospace v" ${v === null ? 'placeholder="•••••••• (unchanged)"' : `value="${SW.esc(typeof v === 'string' ? v : JSON.stringify(v))}"`}></td>
             <td><button class="btn btn-sm btn-light btn-icon del"><i class="ti ti-x"></i></button></td>`;
+        if (v !== null && typeof v !== 'string') tr.querySelector('.v').dataset.json = '1';
         tr.querySelector('.del').addEventListener('click', () => tr.remove());
         $('kv').querySelector('tbody').appendChild(tr);
+    }
+    // numbers, booleans and objects are shown as JSON: save them back with their type
+    function typed(input) {
+        if (!input.dataset.json) return input.value;
+        try { return JSON.parse(input.value); } catch (e) { return input.value; }
     }
     async function openSecret(p, version, reveal) {
         const s = await SW.api(`/api/vault/secret?mount=${encodeURIComponent(mount)}&path=${encodeURIComponent(p)}${version ? '&version=' + version : ''}${reveal ? '&reveal=1' : ''}`);
@@ -103,7 +109,7 @@
         document.querySelectorAll('#kv tbody tr').forEach(tr => {
             const k = tr.querySelector('.k').value.trim();
             const vi = tr.querySelector('.v');
-            if (k) data[k] = (!revealed && vi.value === '' && vi.placeholder) ? null : vi.value;
+            if (k) data[k] = (!revealed && vi.value === '' && vi.placeholder) ? null : typed(vi);
         });
         await SW.api('/api/vault/secret', { body: { mount, path: current, data, merge_existing: true } });
         SW.toast('Secret saved (new version)'); openSecret(current, null, revealed);
