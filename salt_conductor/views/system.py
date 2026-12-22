@@ -1,6 +1,5 @@
-import os
 
-from flask import Blueprint, current_app, g, jsonify, render_template, request
+from flask import Blueprint, current_app, jsonify, render_template, request
 
 from .. import db
 from ..core import admin_required, api_errors, audit, bao, cache_clear, json_body, login_required, repo, salt, salt_client

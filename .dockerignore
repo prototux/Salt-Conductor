@@ -9,3 +9,6 @@ demo
 .env
 docker-compose.yml
 README.md
+tests
+requirements-dev.txt
+pyproject.toml

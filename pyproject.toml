@@ -1,0 +1,16 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+extend-exclude = ["demo"]
+
+[tool.ruff.lint]
+select = ["E9", "F", "B", "PLE"]
+
+[tool.ruff.lint.per-file-ignores]
+# __opts__, __grains__... are injected by the Salt loader
+"salt/extension_modules/**" = ["F821"]
