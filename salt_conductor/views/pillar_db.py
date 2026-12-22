@@ -4,19 +4,19 @@ import yaml
 from flask import Blueprint, Response, current_app, g, jsonify, render_template, request
 
 from .. import db
-from ..core import admin_required, api_errors, audit, bao, json_body, login_required, repo, salt
-from ..salt_utils import TARGET_TYPES, keys
+from ..core import admin_required, api_errors, audit, audited, bao, json_body, login_required, repo, salt
+from ..salt_utils import TARGET_TYPES, keys, nodegroups
 
 bp = Blueprint("pillar_db", __name__)
 
-PILLAR_TGT_TYPES = [t for t in TARGET_TYPES if t[0] != "ipcidr"] + [("ipcidr", "IP / CIDR")]
+MASK = "**********"
 FIELDS = ("target", "tgt_type", "key", "value", "priority", "enabled", "sensitive", "description")
 
 
 def _row_out(row, reveal=False):
     row = dict(row)
     if row.get("sensitive") and not reveal:
-        row["value"] = "**********"
+        row["value"] = MASK
     for k in ("created_at", "updated_at", "changed_at"):
         if row.get(k):
             row[k] = row[k].isoformat()
@@ -33,40 +33,67 @@ def _parse_value(raw):
 
 
 def _validate(b, parse=True):
-    key = (b.get("key") or "").strip().strip(":")
+    if not isinstance(b, dict):
+        raise ValueError("Each entry must be a mapping (target, tgt_type, key, value...)")
+    key = str(b.get("key") or "").strip().strip(":")
     if not key or any(not part.strip() for part in key.split(":")):
         raise ValueError("Pillar key is required (use ':' to nest, e.g. app:db:host)")
     tgt_type = b.get("tgt_type", "glob")
-    if tgt_type not in dict(PILLAR_TGT_TYPES):
-        raise ValueError("Unsupported target type")
+    if tgt_type not in dict(TARGET_TYPES):
+        raise ValueError(f"{key}: unsupported target type")
+    priority = b.get("priority")
+    try:
+        priority = 100 if priority in (None, "") else int(priority)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{key}: the priority must be a number") from exc
     return {
-        "target": (b.get("target") or "*").strip(),
+        "target": str(b.get("target") or "*").strip(),
         "tgt_type": tgt_type,
         "key": key,
         "value": db.Jsonb(_parse_value(b.get("value")) if parse else b.get("value")),
-        "priority": int(b.get("priority") or 100),
+        "priority": priority,
         "enabled": bool(b.get("enabled", True)),
         "sensitive": bool(b.get("sensitive", False)),
-        "description": (b.get("description") or "").strip(),
+        "description": str(b.get("description") or "").strip(),
     }
-
-
-def _history(pid, action, before, after):
-    db.execute(
-        "INSERT INTO conductor_pillar_history (pillar_id, action, before, after, changed_by) VALUES (%s,%s,%s,%s,%s)",
-        (pid, action, db.Jsonb(before) if before else None, db.Jsonb(after) if after else None, g.user["username"]),
-    )
 
 
 def _snapshot(row):
     return {k: row[k] for k in FIELDS if k in row}
 
 
+def _insert(values, pid=None):
+    """pid: reuse the ID of a deleted entry, so that its history stays attached to it."""
+    fields = (*FIELDS, "updated_by") + (("id",) if pid else ())
+    return db.query_one(
+        f"INSERT INTO conductor_pillar ({', '.join(fields)}) "
+        f"VALUES ({', '.join(f'%({f})s' for f in fields)}) RETURNING *",
+        dict(values, updated_by=g.user["username"], id=pid),
+    )
+
+
+def _update(pid, values):
+    fields = (*FIELDS, "updated_by")
+    return db.query_one(
+        f"UPDATE conductor_pillar SET {', '.join(f'{f} = %({f})s' for f in fields)}, updated_at = now() "
+        "WHERE id = %(id)s RETURNING *",
+        dict(values, updated_by=g.user["username"], id=pid),
+    )
+
+
+def _history(pid, action, before=None, after=None):
+    db.execute(
+        "INSERT INTO conductor_pillar_history (pillar_id, action, before, after, changed_by) VALUES (%s,%s,%s,%s,%s)",
+        (pid, action, db.Jsonb(_snapshot(before)) if before else None, db.Jsonb(_snapshot(after)) if after else None,
+         g.user["username"]),
+    )
+
+
 # -- pages -------------------------------------------------------------------
 @bp.route("/pillar/db")
 @login_required
 def index():
-    return render_template("pillar/db.html", page_title="Database pillar", target_types=PILLAR_TGT_TYPES,
+    return render_template("pillar/db.html", page_title="Database pillar", target_types=TARGET_TYPES,
                            minions=keys().get("minions", []))
 
 
@@ -104,13 +131,9 @@ def api_get(pid):
 @api_errors
 def api_create():
     v = _validate(json_body())
-    row = db.query_one(
-        """INSERT INTO conductor_pillar (target, tgt_type, key, value, priority, enabled, sensitive, description, updated_by)
-           VALUES (%(target)s, %(tgt_type)s, %(key)s, %(value)s, %(priority)s, %(enabled)s, %(sensitive)s,
-                   %(description)s, %(user)s) RETURNING *""",
-        dict(v, user=g.user["username"]),
-    )
-    _history(row["id"], "create", None, _snapshot(row))
+    with db.transaction():
+        row = _insert(v)
+        _history(row["id"], "create", after=row)
     audit("pillar_db.create", row["key"], {"id": row["id"], "target": row["target"]})
     return jsonify(_row_out(row))
 
@@ -123,18 +146,13 @@ def api_update(pid):
     if not before:
         return jsonify(error="Not found"), 404
     b = json_body()
-    keep = before["sensitive"] and b.get("value") == "**********"
+    keep = before["sensitive"] and b.get("value") == MASK
     if keep:
         b["value"] = before["value"]  # masked value left untouched
     v = _validate(b, parse=not keep)
-    row = db.query_one(
-        """UPDATE conductor_pillar SET target=%(target)s, tgt_type=%(tgt_type)s, key=%(key)s, value=%(value)s,
-               priority=%(priority)s, enabled=%(enabled)s, sensitive=%(sensitive)s, description=%(description)s,
-               updated_by=%(user)s, updated_at=now()
-           WHERE id=%(id)s RETURNING *""",
-        dict(v, user=g.user["username"], id=pid),
-    )
-    _history(pid, "update", _snapshot(before), _snapshot(row))
+    with db.transaction():
+        row = _update(pid, v)
+        _history(pid, "update", before, row)
     audit("pillar_db.update", row["key"], {"id": pid})
     return jsonify(_row_out(row))
 
@@ -143,9 +161,12 @@ def api_update(pid):
 @admin_required
 @api_errors
 def api_toggle(pid):
-    row = db.query_one("UPDATE conductor_pillar SET enabled = NOT enabled, updated_at = now(), updated_by = %s "
-                       "WHERE id = %s RETURNING *", (g.user["username"], pid))
-    _history(pid, "enable" if row["enabled"] else "disable", None, None)
+    with db.transaction():
+        row = db.query_one("UPDATE conductor_pillar SET enabled = NOT enabled, updated_at = now(), updated_by = %s "
+                           "WHERE id = %s RETURNING *", (g.user["username"], pid))
+        if not row:
+            return jsonify(error="Not found"), 404
+        _history(pid, "enable" if row["enabled"] else "disable")
     audit("pillar_db.toggle", row["key"], {"id": pid, "enabled": row["enabled"]})
     return jsonify(_row_out(row))
 
@@ -154,10 +175,11 @@ def api_toggle(pid):
 @admin_required
 @api_errors
 def api_delete(pid):
-    row = db.query_one("DELETE FROM conductor_pillar WHERE id = %s RETURNING *", (pid,))
-    if not row:
-        return jsonify(error="Not found"), 404
-    _history(pid, "delete", _snapshot(row), None)
+    with db.transaction():
+        row = db.query_one("DELETE FROM conductor_pillar WHERE id = %s RETURNING *", (pid,))
+        if not row:
+            return jsonify(error="Not found"), 404
+        _history(pid, "delete", before=row)
     audit("pillar_db.delete", row["key"], {"id": pid})
     return jsonify(ok=True)
 
@@ -167,14 +189,20 @@ def api_delete(pid):
 @api_errors
 def api_history(pid):
     rows = db.query("SELECT * FROM conductor_pillar_history WHERE pillar_id = %s ORDER BY changed_at DESC LIMIT 50", (pid,))
-    current = db.query_one("SELECT sensitive FROM conductor_pillar WHERE id = %s", (pid,))
+    # one sensitive version is enough to mask them all, the value may be the same in the others;
+    # the history outlives the entry, so its current state (or absence) proves nothing
+    sensitive = db.query_one(
+        """SELECT EXISTS (SELECT 1 FROM conductor_pillar WHERE id = %(id)s AND sensitive)
+               OR EXISTS (SELECT 1 FROM conductor_pillar_history WHERE pillar_id = %(id)s
+                          AND 'true' IN (before->>'sensitive', after->>'sensitive')) AS yes""",
+        {"id": pid},
+    )["yes"]
     out = []
     for r in rows:
         r = _row_out(r)
-        if current and current["sensitive"]:
-            for side in ("before", "after"):
-                if r.get(side):
-                    r[side]["value"] = "**********"
+        for side in ("before", "after"):
+            if sensitive and r.get(side):
+                r[side]["value"] = MASK
         out.append(r)
     return jsonify(out)
 
@@ -187,23 +215,11 @@ def api_restore(pid, hid):
     if not h or not h["before"]:
         raise ValueError("Nothing to restore for this history entry")
     snap = h["before"]
-    exists = db.query_one("SELECT * FROM conductor_pillar WHERE id = %s", (pid,))
     v = _validate(snap, parse=False)
-    if exists:
-        db.execute(
-            """UPDATE conductor_pillar SET target=%(target)s, tgt_type=%(tgt_type)s, key=%(key)s, value=%(value)s,
-                   priority=%(priority)s, enabled=%(enabled)s, sensitive=%(sensitive)s, description=%(description)s,
-                   updated_by=%(user)s, updated_at=now() WHERE id=%(id)s""",
-            dict(v, user=g.user["username"], id=pid),
-        )
-    else:
-        db.execute(
-            """INSERT INTO conductor_pillar (id, target, tgt_type, key, value, priority, enabled, sensitive, description, updated_by)
-               VALUES (%(id)s, %(target)s, %(tgt_type)s, %(key)s, %(value)s, %(priority)s, %(enabled)s, %(sensitive)s,
-                       %(description)s, %(user)s)""",
-            dict(v, user=g.user["username"], id=pid),
-        )
-    _history(pid, "restore", _snapshot(exists) if exists else None, snap)
+    with db.transaction():
+        exists = db.query_one("SELECT * FROM conductor_pillar WHERE id = %s", (pid,))
+        row = _update(pid, v) if exists else _insert(v, pid)
+        _history(pid, "restore", exists, row)
     audit("pillar_db.restore", snap.get("key"), {"id": pid, "history": hid})
     return jsonify(ok=True)
 
@@ -224,8 +240,8 @@ def api_matches():
 @api_errors
 def api_refresh():
     b = json_body()
-    ret = salt().local_async(b.get("target", "*"), "saltutil.refresh_pillar", tgt_type=b.get("tgt_type", "glob"))
-    audit("pillar.refresh", b.get("target", "*"))
+    with audited("pillar.refresh", b.get("target", "*")):
+        ret = salt().local_async(b.get("target", "*"), "saltutil.refresh_pillar", tgt_type=b.get("tgt_type", "glob"))
     return jsonify(jid=ret.get("jid"), minions=ret.get("minions", []))
 
 
@@ -252,21 +268,16 @@ def api_import():
         raise ValueError(f"Invalid YAML: {exc}") from exc
     if not isinstance(entries, list):
         raise ValueError("Expected a YAML list of entries")
-    if b.get("replace"):
-        db.execute("DELETE FROM conductor_pillar")
-    count = 0
-    for e in entries:
-        v = _validate(e, parse=False)
-        row = db.query_one(
-            """INSERT INTO conductor_pillar (target, tgt_type, key, value, priority, enabled, sensitive, description, updated_by)
-               VALUES (%(target)s, %(tgt_type)s, %(key)s, %(value)s, %(priority)s, %(enabled)s, %(sensitive)s,
-                       %(description)s, %(user)s) RETURNING *""",
-            dict(v, user=g.user["username"]),
-        )
-        _history(row["id"], "import", None, _snapshot(row))
-        count += 1
-    audit("pillar_db.import", f"{count} entries", {"replace": bool(b.get("replace"))})
-    return jsonify(imported=count)
+    values = [_validate(e, parse=False) for e in entries]
+    with db.transaction():  # all or nothing: a failure must not leave the minions with half a pillar
+        if b.get("replace"):
+            for row in db.query("DELETE FROM conductor_pillar RETURNING *"):
+                _history(row["id"], "delete", before=row)
+        for v in values:
+            row = _insert(v)
+            _history(row["id"], "import", after=row)
+    audit("pillar_db.import", f"{len(values)} entries", {"replace": bool(b.get("replace"))})
+    return jsonify(imported=len(values))
 
 
 # -- pillar viewer -------------------------------------------------------------
@@ -283,7 +294,6 @@ def api_sources(mid):
 
     # database entries matching this minion (asked to the minion via match.* functions)
     entries = db.query("SELECT * FROM conductor_pillar ORDER BY priority, id")
-    nodegroups = None
     seen = {}
     db_matches = []
     for e in entries:
@@ -292,14 +302,9 @@ def api_sources(mid):
                 "nodegroup": "match.compound", "ipcidr": "match.ipcidr"}.get(e["tgt_type"], "match.glob")
         expr = e["target"]
         if e["tgt_type"] == "nodegroup":
-            if nodegroups is None:
-                try:
-                    nodegroups = salt().runner("salt.cmd", arg=["config.get", "nodegroups"]) or {}
-                except Exception:  # pylint: disable=broad-except
-                    nodegroups = {}
-            expr = nodegroups.get(expr)
+            expr = nodegroups().get(expr)
             if isinstance(expr, list):
-                expr = " or ".join(expr)
+                expr = " ".join(expr)  # a nodegroup can be written as the list of its words
         if not expr:
             ok = False
         elif (func, expr) in seen:
