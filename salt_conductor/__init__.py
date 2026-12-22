@@ -12,7 +12,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 from . import db
 from .config import Config
-from .core import check_csrf, csrf_token, has_perm, load_user
+from .core import check_csrf, csrf_token, load_user
 
 
 def create_app(config_object=Config):
@@ -51,11 +51,16 @@ def create_app(config_object=Config):
         load_user()
         return check_csrf()
 
+    @app.after_request
+    def _headers(resp):
+        _security_headers(resp)
+        return resp
+
     @app.context_processor
     def _ctx():
         return {
             "csrf_token": csrf_token,
-            "has_perm": has_perm,
+            "csp_nonce": _csp_nonce,
             "site_name": app.config["SITE_NAME"],
             "short_name": app.config["SHORT_NAME"],
             "now": datetime.now(timezone.utc),
@@ -88,6 +93,27 @@ def create_app(config_object=Config):
         return render_template("error.html", code=400, title="Bad request", message=str(err.description)), 400
 
     return app
+
+
+def _csp_nonce():
+    if "csp_nonce" not in g:
+        g.csp_nonce = secrets.token_urlsafe(16)
+    return g.csp_nonce
+
+
+def _security_headers(resp):
+    """The pages show data sent by minions: if some of it ever reaches the HTML unescaped, the
+    Content-Security-Policy keeps it from running as a script with the user's rights."""
+    resp.headers["Content-Security-Policy"] = (
+        f"default-src 'self'; script-src 'self' 'nonce-{_csp_nonce()}'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    )
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "same-origin"
+    if request.endpoint != "static":
+        # job results and revealed secrets must not stay in browser or proxy caches
+        resp.headers["Cache-Control"] = "no-store"
 
 
 def _persistent_secret_key(data_dir):

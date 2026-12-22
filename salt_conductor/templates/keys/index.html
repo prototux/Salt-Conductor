@@ -31,7 +31,7 @@
 </div>
 {% endblock %}
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function () {
     let data = null, group = 'minions_pre';
     const tbody = document.querySelector('#keys-table tbody');

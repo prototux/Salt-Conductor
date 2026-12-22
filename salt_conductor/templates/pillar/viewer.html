@@ -35,7 +35,7 @@
 </div>
 {% endblock %}
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function () {
     let merged = null;
     async function load(unmask) {

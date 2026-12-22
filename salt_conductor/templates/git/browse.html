@@ -73,7 +73,7 @@
 </div>
 {% endblock %}
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function () {
     const cur = {{ path|tojson }};
     const join = n => (cur ? cur + '/' : '') + n;

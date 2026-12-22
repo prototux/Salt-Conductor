@@ -88,7 +88,7 @@
 </div></div></div>
 {% endblock %}
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function () {
     const pm = () => bootstrap.Modal.getOrCreateInstance('#policy-modal');
     document.querySelectorAll('[data-policy]').forEach(a => a.addEventListener('click', async e => {

@@ -5,7 +5,7 @@ import hmac
 import secrets
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from flask import abort, current_app, g, jsonify, redirect, request, session, url_for
 
@@ -140,19 +140,6 @@ def load_user():
 def _is_admin(perms):
     flat = [p for p in perms if isinstance(p, str)]
     return ".*" in flat and "@wheel" in flat and "@runner" in flat
-
-
-def has_perm(kind):
-    """kind: '@wheel', '@runner', '@jobs' or an execution function name."""
-    if not g.get("user"):
-        return False
-    perms = g.user["perms"]
-    for p in perms:
-        if isinstance(p, str) and (p == kind or p == ".*" and not kind.startswith("@")):
-            return True
-        if isinstance(p, dict) and kind in p:
-            return True
-    return False
 
 
 def wants_json():

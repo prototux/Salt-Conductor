@@ -40,7 +40,7 @@
 </div>
 {% endblock %}
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 document.querySelectorAll('.matches').forEach(async td => {
     try {
         const list = await SW.api('/api/preview-target', { quiet: true, body: { tgt: td.dataset.tgt, tgt_type: td.dataset.type } });

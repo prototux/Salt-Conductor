@@ -49,7 +49,7 @@
     <div class="modal-body"><pre class="output" id="raw"></pre></div></div></div></div>
 {% endblock %}
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function () {
     let job = {{ job|tojson }};
     const JID = job.jid;

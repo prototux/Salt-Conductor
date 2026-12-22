@@ -37,7 +37,7 @@
 </div>
 {% endblock %}
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function () {
     const $ = id => document.getElementById(id);
     let mount = {{ mount|tojson }}, path = {{ path|tojson }}, current = null, revealed = false, viewing = null;

@@ -83,7 +83,7 @@
 <script src="{{ url_for('static', filename='vendor/codemirror/mode/properties.js') }}"></script>
 <script src="{{ url_for('static', filename='vendor/codemirror/mode/markdown.js') }}"></script>
 <script src="{{ url_for('static', filename='vendor/codemirror/mode/javascript.js') }}"></script>
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function () {
     const PATH = {{ path|tojson }};
     // YAML + Jinja overlay for .sls / templates

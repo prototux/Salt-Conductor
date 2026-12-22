@@ -41,33 +41,11 @@
 </div>
 {% endblock %}
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function () {
     const box = document.getElementById('events');
     let paused = false, count = 0, times = [];
     const glob = p => new RegExp('^' + p.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + (p.endsWith('*') ? '' : '.*') );
-    function tagClass(tag) {
-        if (/\/ret\//.test(tag)) return 'primary';
-        if (/\/new$/.test(tag)) return 'secondary';
-        if (/auth/.test(tag)) return 'warning';
-        if (/presence|start/.test(tag)) return 'info';
-        if (/error|fail/.test(tag)) return 'danger';
-        return 'dark';
-    }
-    function eventRow(ev, when) {
-        const d = document.createElement('div');
-        d.className = 'event-row';
-        const data = ev.data || {};
-        const summary = data.fun ? `${data.fun}${data.id ? ' ← ' + data.id : ''}${data.tgt ? ' → ' + (Array.isArray(data.tgt) ? data.tgt.join(',') : data.tgt) : ''}${data.success === false ? ' ✗' : ''}` : (data.id || '');
-        d.innerHTML = `<div class="d-flex gap-2 align-items-center cursor-pointer">
-            <span class="text-muted fs-xxs font-monospace" style="width:70px">${SW.esc(when)}</span>
-            <span class="badge badge-soft-${tagClass(ev.tag)} ev-tag text-truncate" style="max-width:55%">${SW.esc(ev.tag)}</span>
-            <span class="text-truncate text-muted">${SW.esc(summary)}</span>
-            ${data.jid ? `<a class="ms-auto font-monospace fs-xxs" href="/jobs/${data.jid}" onclick="event.stopPropagation()">${data.jid}</a>` : ''}</div>
-            <pre class="output">${SW.esc(JSON.stringify(data, null, 2))}</pre>`;
-        d.firstElementChild.addEventListener('click', () => d.classList.toggle('open'));
-        return d;
-    }
     function accept(ev) {
         const f = document.getElementById('tag-filter').value.trim();
         if (f && !glob(f).test(ev.tag)) return false;
@@ -86,7 +64,7 @@
             document.getElementById('ev-count').textContent = count;
             if (paused || !accept(ev)) return;
             if (box.querySelector('.empty-state')) box.innerHTML = '';
-            box.prepend(eventRow(ev, new Date().toLocaleTimeString()));
+            box.prepend(SW.eventRow(ev, new Date().toLocaleTimeString()));
             while (box.children.length > 500) box.lastChild.remove();
         };
     }
@@ -109,7 +87,7 @@
         const d = await SW.api('/api/events/history?' + params);
         document.getElementById('hist-total').textContent = `${d.total} events · page ${d.page}`;
         hb.innerHTML = '';
-        d.rows.forEach(r => hb.appendChild(eventRow({ tag: r.tag, data: r.data }, new Date(r.alter_time).toLocaleString())));
+        d.rows.forEach(r => hb.appendChild(SW.eventRow({ tag: r.tag, data: r.data }, new Date(r.alter_time).toLocaleString())));
         if (!d.rows.length) hb.innerHTML = '<div class="empty-state"><i class="ti ti-database-off"></i>No stored events (enable event_return: pgjsonb on the master)</div>';
     }
     document.getElementById('hist-tab').addEventListener('shown.bs.tab', () => loadHist());

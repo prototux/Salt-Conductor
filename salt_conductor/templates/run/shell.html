@@ -22,7 +22,7 @@
 <datalist id="minion-ids">{% for m in minions %}<option value="{{ m }}">{% endfor %}</datalist>
 {% endblock %}
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function () {
     const term = document.getElementById('term'), input = document.getElementById('cmd');
     let history = JSON.parse(localStorage.getItem('conductor.shell') || '[]'), hpos = history.length, busy = false;
@@ -44,13 +44,7 @@
                 cwd: document.getElementById('cwd').value, runas: document.getElementById('runas').value } });
             const minions = Object.keys(res).sort();
             if (!minions.length) print('<span class="err">No minion returned.</span>');
-            for (const m of minions) {
-                const r = res[m];
-                if (typeof r !== 'object') { print(`<span class="host">${SW.esc(m)}:</span> <span class="err">${SW.esc(r)}</span>`); continue; }
-                const multi = minions.length > 1;
-                print(`${multi ? `<span class="host">${SW.esc(m)}</span> ` : ''}${r.retcode ? `<span class="err">(exit ${r.retcode})</span>` : ''}`
-                    + `<pre class="m-0 text-reset" style="white-space:pre-wrap">${SW.esc(r.stdout || '')}${r.stderr ? `<span class="err">${SW.esc(r.stderr)}</span>` : ''}</pre>`);
-            }
+            for (const m of minions) print(SW.shellOutput(m, res[m], minions.length > 1));
         } catch (err) {
             print(`<span class="err">${SW.esc(err.message)}</span>`);
         } finally { busy = false; input.disabled = false; input.focus(); }

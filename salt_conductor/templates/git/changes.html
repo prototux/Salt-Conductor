@@ -39,7 +39,7 @@
 </div>
 {% endblock %}
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function () {
     const diff = {{ diff|tojson }};
     if (diff) document.getElementById('diff').appendChild(SW.renderDiff(diff));

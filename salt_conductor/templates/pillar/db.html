@@ -81,7 +81,7 @@
 <datalist id="minion-ids">{% for m in minions %}<option value="{{ m }}">{% endfor %}</datalist>
 {% endblock %}
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function () {
     let rows = [];
     const $ = id => document.getElementById(id);

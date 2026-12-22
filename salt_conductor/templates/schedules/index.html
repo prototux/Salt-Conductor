@@ -38,7 +38,7 @@
 <datalist id="minion-ids">{% for m in minions %}<option value="{{ m }}">{% endfor %}</datalist>
 {% endblock %}
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function () {
     const $ = id => document.getElementById(id);
     const tb = $('sched-body');
@@ -61,7 +61,7 @@
                 const all = enabled.length === minions.length;
                 return `<tr><td class="fw-semibold">${SW.esc(name)}</td><td><code>${SW.esc(j.function)}</code></td>
                     <td class="font-monospace fs-xs">${SW.esc([...(j.job_args || []), ...Object.entries(j.job_kwargs || {}).map(([k, v]) => k + '=' + JSON.stringify(v))].join(' '))}</td>
-                    <td>${SW.esc(when)}${j.splay ? ` <span class="text-muted fs-xs">(splay ${j.splay}s)</span>` : ''}</td>
+                    <td>${SW.esc(when)}${j.splay ? ` <span class="text-muted fs-xs">(splay ${SW.esc(typeof j.splay === 'object' ? JSON.stringify(j.splay) : j.splay)}s)</span>` : ''}</td>
                     <td>${minions.map(m => `<span class="badge badge-soft-info me-1">${SW.esc(m)}</span>`).join('')}</td>
                     <td>${all ? '<span class="badge badge-soft-primary">enabled</span>' : enabled.length ? '<span class="badge badge-soft-warning">partial</span>' : '<span class="badge badge-soft-dark">disabled</span>'}</td>
                     <td class="table-actions" data-name="${SW.esc(name)}" data-minions="${SW.esc(minions.join(','))}">

@@ -17,7 +17,7 @@
                 <button class="btn btn-sm btn-primary flex-grow-1"><i class="ti ti-filter me-1"></i>Filter</button>
                 <a class="btn btn-sm btn-light" href="{{ url_for('jobs.index') }}" title="Reset"><i class="ti ti-x"></i></a>
             </div>
-            <div class="col-12"><div class="form-check form-switch"><input class="form-check-input" type="checkbox" name="internal" value="1" id="internal" {% if filters.show_internal %}checked{% endif %} onchange="this.form.submit()"><label class="form-check-label fs-xs" for="internal">Show internal jobs (find_job, vault token issuing, status polling…)</label></div></div>
+            <div class="col-12"><div class="form-check form-switch"><input class="form-check-input" type="checkbox" name="internal" value="1" id="internal" {% if filters.show_internal %}checked{% endif %} data-autosubmit><label class="form-check-label fs-xs" for="internal">Show internal jobs (find_job, vault token issuing, status polling…)</label></div></div>
         </form>
     </div>
 </div>
