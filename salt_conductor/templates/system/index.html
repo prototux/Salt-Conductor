@@ -26,8 +26,8 @@
                 <thead><tr><th>Repo</th><th>Remote</th><th>Branch</th><th>HEAD</th><th>Changes</th></tr></thead>
                 <tbody>{% for r in repos %}<tr>
                     <td class="fw-semibold"><a href="{{ url_for(r.name ~ '.browse') }}">{{ r.name }}</a></td>
-                    <td class="font-monospace fs-xs text-truncate" style="max-width:220px">{{ r.url or 'not configured' }}</td>
-                    {% if r.ok %}<td><span class="badge badge-soft-dark">{{ r.branch }}</span></td><td class="fs-xs"><span class="font-monospace">{{ r.head.short }}</span> {{ r.head.subject|truncate(40) }}</td><td>{{ r.changes }}</td>
+                    <td class="font-monospace fs-xs text-truncate" style="max-width:220px">{{ r.url or '-' }}<div class="text-muted">{{ r.source }}</div></td>
+                    {% if r.ok %}<td><span class="badge badge-soft-dark">{{ r.branch }}</span></td><td class="fs-xs"><span class="font-monospace">{{ r.head.short }}</span> {{ r.head.subject|truncate(40) }}</td><td>{{ r.changes if r.source == 'upstream' else 'read-only' }}</td>
                     {% else %}<td colspan="3" class="text-danger fs-xs">{{ r.error }}</td>{% endif %}
                 </tr>{% endfor %}</tbody>
             </table></div>

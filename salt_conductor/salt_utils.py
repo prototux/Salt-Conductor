@@ -28,7 +28,7 @@ INTERNAL_FUNS = [
     "saltutil.find_job", "sys.list_functions", "sys.doc", "test.true",
     "match.compound", "match.glob", "match.grain", "match.grain_pcre", "match.ipcidr", "match.list",
     "match.pcre", "match.pillar",
-    "runner.cache.grains", "runner.doc.runner", "runner.doc.wheel", "runner.jobs.active", "runner.jobs.list_jobs",
+    "runner.cache.grains", "runner.conductor_git.query", "runner.doc.runner", "runner.doc.wheel", "runner.jobs.active", "runner.jobs.list_jobs",
     "runner.manage.status", "runner.salt.cmd",
     "runner.vault.generate_new_token", "runner.vault.generate_secret_id", "runner.vault.get_config",
     "runner.vault.get_config_new", "runner.vault.show_policies",

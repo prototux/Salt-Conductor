@@ -11,19 +11,21 @@
             <div class="dropdown-menu">
                 <h6 class="dropdown-header">Switch branch (= saltenv{{ ' / pillarenv' if kind == 'pillar' else '' }})</h6>
                 {% for b in branches %}<a class="dropdown-item {% if b == branch %}active{% endif %}" href="#" data-checkout="{{ b }}">{{ b }}</a>{% endfor %}
-                <div class="dropdown-divider"></div>
-                <a class="dropdown-item" href="#" id="new-branch"><i class="ti ti-plus me-1"></i>New branch…</a>
+                {% if not read_only %}<div class="dropdown-divider"></div>
+                <a class="dropdown-item" href="#" id="new-branch"><i class="ti ti-plus me-1"></i>New branch…</a>{% endif %}
             </div>
         </div>
-        {% if changes %}<a href="{{ url_for(kind ~ '.changes') }}" class="badge badge-soft-warning fs-xs"><i class="ti ti-pencil"></i> {{ changes|length }} uncommitted</a>{% else %}<span class="badge badge-soft-primary fs-xs"><i class="ti ti-check"></i> clean</span>{% endif %}
+        {% if read_only %}<span class="badge badge-soft-info fs-xs" title="{{ 'Read from the cache directory of the master' if source == 'master-cache' else 'Read from the cache of the master through salt-api' }}"><i class="ti ti-lock"></i> read-only &middot; {{ source }}</span>
+        <span class="text-muted fs-xs">fetched {{ fetched|timeago }}</span>
+        {% elif changes %}<a href="{{ url_for(kind ~ '.changes') }}" class="badge badge-soft-warning fs-xs"><i class="ti ti-pencil"></i> {{ changes|length }} uncommitted</a>{% else %}<span class="badge badge-soft-primary fs-xs"><i class="ti ti-check"></i> clean</span>{% endif %}
         {% if ahead %}<span class="badge badge-soft-secondary fs-xs"><i class="ti ti-arrow-up"></i> {{ ahead }} to push</span>{% endif %}
         {% if behind %}<span class="badge badge-soft-danger fs-xs"><i class="ti ti-arrow-down"></i> {{ behind }} behind</span>{% endif %}
         <div class="ms-auto d-flex gap-1 flex-wrap">
             <a class="btn btn-sm btn-light" href="{{ url_for(kind ~ '.browse') }}"><i class="ti ti-folder me-1"></i>Files</a>
-            <a class="btn btn-sm btn-light" href="{{ url_for(kind ~ '.changes') }}"><i class="ti ti-git-commit me-1"></i>Changes</a>
+            {% if not read_only %}<a class="btn btn-sm btn-light" href="{{ url_for(kind ~ '.changes') }}"><i class="ti ti-git-commit me-1"></i>Changes</a>{% endif %}
             <a class="btn btn-sm btn-light" href="{{ url_for(kind ~ '.history') }}"><i class="ti ti-history me-1"></i>History</a>
             {% if kind == 'states' %}<a class="btn btn-sm btn-light" href="{{ url_for('states.topfile') }}"><i class="ti ti-sitemap me-1"></i>Top file</a>{% endif %}
-            <button class="btn btn-sm btn-light" data-git="pull" title="Pull from remote"><i class="ti ti-download me-1"></i>Pull</button>
+            <button class="btn btn-sm btn-light" data-git="pull" title="{{ 'Ask the master to fetch its remotes' if read_only else 'Pull from remote' }}"><i class="ti ti-download me-1"></i>{{ 'Refresh' if read_only else 'Pull' }}</button>
             {% if ahead %}<button class="btn btn-sm btn-soft-secondary" data-git="push"><i class="ti ti-upload me-1"></i>Push</button>{% endif %}
             <button class="btn btn-sm btn-soft-primary" data-git="deploy" title="{{ 'fileserver.update + saltutil.sync_all' if kind == 'states' else 'git_pillar.update + saltutil.refresh_pillar' }}"><i class="ti ti-rocket me-1"></i>Deploy to master</button>
         </div>

@@ -64,7 +64,8 @@ def test_nodegroup_matching(admin, salt):
     salt.answers["salt.cmd"] = {"web": ["G@role:web", "and", "web*"]}
     salt.answers["match.compound"] = {"web01": True}
     assert admin.get("/api/pillar/sources/web01").json["db"][0]["matched"] is True
-    assert salt.calls[-1]["arg"] == ["G@role:web and web*"]
+    match = next(c for c in salt.calls if c.get("fun", "").startswith("match."))
+    assert match["arg"] == ["G@role:web and web*"]
 
 
 def test_sensitive_pillar_history(admin, viewer):

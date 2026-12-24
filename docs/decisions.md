@@ -28,8 +28,25 @@ empty return is a failure.
 **Strict Content-Security-Policy.** Inline scripts need `nonce="{{ csp_nonce() }}"`, inline handlers
 (`onclick=`) don't run. Data sent by minions goes through `SW.esc()` before `innerHTML`.
 
+## 2026-12: read-only git sources
+
+**The git pages can read the cache of the master** (`CONDUCTOR_GIT_SOURCE`), in place when it is
+mounted or through salt-api, which is also the fallback. Rejected: mirroring the cache into the data
+directory (a second copy to keep in sync).
+
+**One file does the reading, `conductor_git.py`.** It is a Salt runner, and the application loads the
+same file for the mounted cache, so both sources behave alike. Rejected: `salt.cmd` with `cp.*`, which
+gives access to every execution module on the master, has no history and doesn't cover git_pillar.
+
+**The runner only accepts named operations** on commit ids, never git arguments: a user allowed to
+call it must not be able to run commands on the master.
+
+**A remote that is set but fails is an error, not a reason to fall back**: silently showing another
+source would hide the problem, and turn an editable repository into a read-only one.
+
 ## Known limits
 
+* With `salt-api`, Salt keeps the results of the runner in its job cache, git pillar files included.
 * Caches are per Gunicorn worker: "Clear Conductor cache" clears one worker, the others follow when
   their entries expire (10 minutes at most).
 * Salt tokens are stored in clear in PostgreSQL.

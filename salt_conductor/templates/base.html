@@ -203,13 +203,13 @@
                 <li class="side-nav-title">Configuration</li>
                 {% call navgroup('states', 'brand-git', 'States', ['states.']) %}
                     {{ navlink('states.browse', None, 'Files', 'states.browse') }}
-                    {{ navlink('states.changes', None, 'Changes') }}
+                    {% if git_source('states') == 'upstream' %}{{ navlink('states.changes', None, 'Changes') }}{% endif %}
                     {{ navlink('states.history', None, 'History', 'states.commit') }}
                     {{ navlink('states.topfile', None, 'Top file') }}
                 {% endcall %}
                 {% call navgroup('pillar', 'database', 'Pillar', ['pillar.', 'pillar_db.', 'vault.']) %}
                     {{ navlink('pillar.browse', None, 'Git pillar', 'pillar.browse') }}
-                    {{ navlink('pillar.changes', None, 'Git changes') }}
+                    {% if git_source('pillar') == 'upstream' %}{{ navlink('pillar.changes', None, 'Git changes') }}{% endif %}
                     {{ navlink('pillar.history', None, 'Git history', 'pillar.commit') }}
                     {{ navlink('pillar_db.index', None, 'Database pillar') }}
                     {% if g.user and g.user.is_admin %}{{ navlink('vault.index', None, 'Secrets (OpenBao)', 'vault.') }}{% endif %}

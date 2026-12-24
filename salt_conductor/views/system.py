@@ -26,10 +26,10 @@ def index():
     repos = []
     for name in ("states", "pillar"):
         rp = repo(name)
-        info = {"name": name, "url": redact_url(rp.url), "workdir": rp.workdir, "ok": False}
+        info = {"name": name, "source": rp.source, "ok": False}
         try:
             rp.ensure()
-            info.update(ok=True, branch=rp.current_branch(), changes=len(rp.status()),
+            info.update(ok=True, url=redact_url(rp.url), branch=rp.current_branch(), changes=len(rp.status()),
                         head=(rp.log(limit=1) or [{}])[0])
         except Exception as exc:  # pylint: disable=broad-except
             info["error"] = str(exc)
@@ -84,6 +84,7 @@ def api_maintenance():
     elif action == "fileserver_update":
         salt().runner("fileserver.update", timeout=120)
         salt().runner("git_pillar.update", timeout=120)
+        cache_clear("git:")
         n = 0
     else:
         raise ValueError("Unknown action")
@@ -131,6 +132,7 @@ def search():
             try:
                 rp = repo(name)
                 rp.ensure()
+                rp.prefetch(("files", {}), ("grep", {"pattern": q, "limit": 30}))
                 for f in rp.walk_files():
                     if ql in f.lower():
                         res["files"].append({"repo": name, "path": f, "match": "name"})

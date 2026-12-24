@@ -17,7 +17,7 @@
                 <td class="fs-xs text-muted">{{ c.stat }}</td>
                 <td class="table-actions">
                     <a class="btn btn-sm btn-light" href="{{ url_for(kind ~ '.commit', sha=c.sha) }}"><i class="ti ti-eye"></i></a>
-                    <button class="btn btn-sm btn-soft-warning" data-revert="{{ c.sha }}" title="Revert"><i class="ti ti-arrow-back-up"></i></button>
+                    {% if not read_only %}<button class="btn btn-sm btn-soft-warning" data-revert="{{ c.sha }}" title="Revert"><i class="ti ti-arrow-back-up"></i></button>{% endif %}
                 </td>
             </tr>
             {% else %}<tr><td colspan="6"><div class="empty-state"><i class="ti ti-git-commit"></i>No commits</div></td></tr>{% endfor %}

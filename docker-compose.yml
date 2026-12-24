@@ -20,6 +20,9 @@ services:
       - conductor-data:/data
       # deploy key + known_hosts for SSH git remotes:
       # - ./ssh:/home/conductor/.ssh:ro
+      # CONDUCTOR_GIT_SOURCE=master-cache: these two folders only, the others hold secrets of the master
+      # - /var/cache/salt/master/gitfs:/var/cache/salt/master/gitfs:ro
+      # - /var/cache/salt/master/git_pillar:/var/cache/salt/master/git_pillar:ro
     read_only: true
     tmpfs:
       - /tmp

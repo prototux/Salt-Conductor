@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 import psycopg
 from flask import abort, current_app, g, jsonify, redirect, request, session, url_for
 
-from . import db
+from . import db, gitcache
 from .gitrepo import GitError, GitRepo
 from .openbao import OpenBao, OpenBaoError
 from .saltapi import SaltAPI, SaltAPIError, SaltAuthError
@@ -38,15 +38,45 @@ def bao():
     return current_app.extensions["openbao"]
 
 
+def git_source(name):
+    """Where the repository is really read from, see GIT_SOURCE in config.py."""
+    cfg = current_app.config
+    if cfg["GIT_SOURCE"] == "upstream" and cfg[f"{name.upper()}_REPO"]:
+        return "upstream"
+    if cfg["GIT_SOURCE"] == "master-cache" and gitcache.readable(cfg["SALT_CACHE_DIR"], name):
+        return "master-cache"
+    return "salt-api"
+
+
 def repo(name):
+    cfg = current_app.config
+    source = git_source(name)
+    if source != "upstream":
+        return _cached_repo(name, source)
     key = f"repo_{name}"
     if key not in current_app.extensions:
-        cfg = current_app.config
-        url = cfg["STATES_REPO"] if name == "states" else cfg["PILLAR_REPO"]
         current_app.extensions[key] = GitRepo(
-            name, url, f"{cfg['REPO_DIR'].rstrip('/')}/{name}", cfg["GIT_DEFAULT_BRANCH"]
+            name, cfg[f"{name.upper()}_REPO"], f"{cfg['REPO_DIR'].rstrip('/')}/{name}", cfg["GIT_DEFAULT_BRANCH"]
         )
     return current_app.extensions[key]
+
+
+def _cached_repo(name, source):
+    """One per request: the branch is the choice of the user, and so are the rights on salt-api."""
+    cfg = current_app.config
+    remote = cfg[f"{name.upper()}_REMOTE"] or None
+    if source == "master-cache":
+        def query(ops):
+            return gitcache.query_directory(cfg["SALT_CACHE_DIR"], name, ops, remote)
+    else:
+        def query(ops):
+            def ask():
+                return gitcache.query_master(salt(), name, ops, remote)
+            if ops != [{"op": "info"}]:
+                return ask()
+            # asked by every page, while a runner takes about a second
+            return cached(user_key(f"git:{name}"), cfg["STATUS_CACHE_SECONDS"], ask)
+    return gitcache.CachedRepo(name, source, query, session.get(f"branch_{name}"), cfg["GIT_DEFAULT_BRANCH"])
 
 
 class BoundSalt:

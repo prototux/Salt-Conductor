@@ -28,7 +28,7 @@
             <div class="card-body" id="vault"></div>
         </div>
         <div class="card">
-            <div class="card-header"><h4 class="card-title"><i class="ti ti-brand-git me-1 text-muted"></i>Git pillar <code>top.sls</code></h4><div class="card-actions"><a class="btn btn-sm btn-light" href="{{ url_for('pillar.edit', path='top.sls') }}">Edit</a></div></div>
+            <div class="card-header"><h4 class="card-title"><i class="ti ti-brand-git me-1 text-muted"></i>Git pillar <code>top.sls</code></h4><div class="card-actions"><a class="btn btn-sm btn-light" href="{{ url_for('pillar.edit', path='top.sls') }}">{{ 'Edit' if git_source('pillar') == 'upstream' else 'View' }}</a></div></div>
             <div class="card-body"><pre class="output" id="gittop"></pre></div>
         </div>
     </div>

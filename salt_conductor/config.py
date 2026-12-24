@@ -38,7 +38,15 @@ class Config:
     OPENBAO_SALT_MOUNT = _env("OPENBAO_SALT_MOUNT", "secret")
     OPENBAO_SALT_PREFIX = _env("OPENBAO_SALT_PREFIX", "salt")
 
-    # Git repositories (states served by gitfs, pillar by git_pillar)
+    # Git repositories (states served by gitfs, pillar by git_pillar). Where they are read from:
+    #   upstream      clone the remotes below, with editing, commits and pushes
+    #   master-cache  read-only, from the cache directory of the master (mounted here)
+    #   salt-api      read-only, from the same cache through the conductor_git runner
+    # salt-api also replaces a source that can't be used: no remote set, no readable cache.
+    GIT_SOURCE = _env("GIT_SOURCE", "upstream")
+    SALT_CACHE_DIR = _env("SALT_CACHE_DIR", "/var/cache/salt/master")
+    STATES_REMOTE = _env("STATES_REMOTE", "")  # which one, when the master has several remotes
+    PILLAR_REMOTE = _env("PILLAR_REMOTE", "")
     REPO_DIR = _env("REPO_DIR", os.path.join(DATA_DIR, "repos"))
     STATES_REPO = _env("STATES_REPO", "")
     PILLAR_REPO = _env("PILLAR_REPO", "")
