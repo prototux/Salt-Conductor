@@ -31,6 +31,8 @@ class FakeSalt(SaltAPI):
         low = chunks[0]
         self.calls.append(low)
         answer = self.answers.get(low["fun"], {})
+        if callable(answer):
+            answer = answer(**low.get("kwarg", {}))
         if isinstance(answer, Exception):
             raise answer
         if low["client"] == "wheel":
@@ -131,7 +133,8 @@ def app(_app, tmp_path):
     core.cache_clear()
     _app.extensions.pop("repo_states", None)
     _app.extensions.pop("repo_pillar", None)
-    _app.config.update(REPO_DIR=str(tmp_path / "repos"), STATES_REPO="", PILLAR_REPO="")
+    _app.config.update(REPO_DIR=str(tmp_path / "repos"), STATES_REPO="", PILLAR_REPO="",
+                       GIT_SOURCE="upstream", SALT_CACHE_DIR=str(tmp_path / "master"), STATES_REMOTE="", PILLAR_REMOTE="")
     _app.extensions["salt_client"] = FakeSalt()
     return _app
 

@@ -47,7 +47,24 @@ def _author_env(name, email):
             "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email}
 
 
+def sls_names(paths):
+    """SLS names (dotted) of .sls files, without the top files and the custom modules."""
+    names = set()
+    for rel in paths:
+        if rel.startswith("_"):
+            continue
+        name = rel[:-4].replace("/", ".")
+        if name.endswith(".init"):
+            name = name[:-5]
+        if name != "top":
+            names.add(name)
+    return sorted(names)
+
+
 class GitRepo:
+    source = "upstream"
+    read_only = False
+
     def __init__(self, name, url, workdir, default_branch="main"):
         self.name = name
         self.url = url
@@ -250,16 +267,13 @@ class GitRepo:
 
     def sls_list(self):
         """Return SLS names (dotted) present in the working copy."""
-        names = []
-        for rel in self.walk_files(".sls"):
-            if rel.split(os.sep)[0].startswith("_"):
-                continue
-            name = rel[:-4].replace(os.sep, ".")
-            if name.endswith(".init"):
-                name = name[:-5]
-            if name != "top":
-                names.append(name)
-        return sorted(set(names))
+        return sls_names(self.walk_files(".sls"))
+
+    def is_file(self, path):
+        return os.path.isfile(self.safe_path(path)[0])
+
+    def prefetch(self, *ops):
+        """Only useful when reading is slow, see CachedRepo."""
 
     def read(self, path):
         full, _ = self.safe_path(path)

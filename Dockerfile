@@ -26,6 +26,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY gunicorn.conf.py .
 COPY salt_conductor ./salt_conductor
+# also read by the application, see salt_conductor/gitcache.py
+COPY salt/extension_modules ./salt/extension_modules
 
 USER 10001
 VOLUME ["/data"]

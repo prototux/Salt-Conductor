@@ -14,7 +14,8 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 from . import db
 from .config import Config
-from .core import cached, check_csrf, csrf_token, load_user, only_user, user_key, wants_json
+from .core import cached, check_csrf, csrf_token, git_source, load_user, only_user, user_key, wants_json
+from .gitcache import SOURCES
 from .salt_utils import jid_to_datetime, keys
 from .saltapi import SaltAPIError, SaltAuthError
 
@@ -29,6 +30,9 @@ def create_app(config_object=Config):
     if app.config["PROXY_FIX"]:
         hops = app.config["PROXY_FIX"]
         app.wsgi_app = ProxyFix(app.wsgi_app, x_for=hops, x_proto=hops, x_host=hops)
+
+    if app.config["GIT_SOURCE"] not in SOURCES:
+        raise ValueError(f"CONDUCTOR_GIT_SOURCE must be one of: {', '.join(SOURCES)}")
 
     db.init_db(app)
 
@@ -68,6 +72,7 @@ def create_app(config_object=Config):
             "site_name": app.config["SITE_NAME"],
             "short_name": app.config["SHORT_NAME"],
             "now": datetime.now(timezone.utc),
+            "git_source": git_source,
             "nav": _nav_counters() if g.get("user") else {},
         }
 

@@ -95,7 +95,8 @@ Salt's `ldap` eauth does the work (see `demo/salt/master.d/50-ldap.conf`):
 * Users who can reach salt-api directly are not subject to that restriction: keep it reachable
   from Salt Conductor only.
 * The git repositories can be read by every user, git pillar included: keep secrets in OpenBao
-  or in *sensitive* database pillar entries.
+  or in *sensitive* database pillar entries. With `CONDUCTOR_GIT_SOURCE=salt-api`, only by users
+  whose ACL allows `conductor_git.query`.
 * CSRF protection on every state-changing request, Content-Security-Policy, and an audit trail in
   PostgreSQL of every action, failed ones and refused logins included.
 
@@ -120,7 +121,10 @@ All settings are environment variables (see [`.env.example`](.env.example)).
 | `CONDUCTOR_DATABASE_URL` | `postgresql://salt:salt@localhost:15432/salt` | PostgreSQL shared with the master |
 | `CONDUCTOR_OPENBAO_URL`, `CONDUCTOR_OPENBAO_TOKEN` | | OpenBao/Vault (no token = Secrets pages disabled) |
 | `CONDUCTOR_OPENBAO_SALT_MOUNT`, `CONDUCTOR_OPENBAO_SALT_PREFIX` | `secret`, `salt` | KV path read by the vault ext_pillar |
-| `CONDUCTOR_STATES_REPO`, `CONDUCTOR_PILLAR_REPO` | | Git remotes |
+| `CONDUCTOR_GIT_SOURCE` | `upstream` | Where states and pillar are read from: `upstream`, `master-cache` or `salt-api`, see [below](#git-sources) |
+| `CONDUCTOR_STATES_REPO`, `CONDUCTOR_PILLAR_REPO` | | Git remotes (`upstream`) |
+| `CONDUCTOR_SALT_CACHE_DIR` | `/var/cache/salt/master` | Cache directory of the master (`master-cache`) |
+| `CONDUCTOR_STATES_REMOTE`, `CONDUCTOR_PILLAR_REMOTE` | | URL or `name` of the remote to show when the master has several (`master-cache`, `salt-api`) |
 | `CONDUCTOR_REPO_DIR` | `$CONDUCTOR_DATA_DIR/repos` | Git working copies |
 | `CONDUCTOR_GIT_DEFAULT_BRANCH` | `main` | Branch mapped to the `base` saltenv |
 | `CONDUCTOR_GIT_AUTO_DEPLOY` | `true` | Update gitfs / git_pillar right after a push |
@@ -129,6 +133,40 @@ All settings are environment variables (see [`.env.example`](.env.example)).
 | `CONDUCTOR_SITE_NAME`, `CONDUCTOR_SHORT_NAME` | `Salt Conductor`, `Conductor` | Branding |
 | `CONDUCTOR_WORKERS`, `CONDUCTOR_THREADS` | `2`, `16` | Gunicorn workers / threads per worker |
 | `CONDUCTOR_LOG_LEVEL`, `CONDUCTOR_ACCESS_LOG` | `info`, `true` | Logging |
+
+### Git sources
+
+| `CONDUCTOR_GIT_SOURCE` | Reads | Access | Needs |
+|---|---|---|---|
+| `upstream` | A clone of `CONDUCTOR_*_REPO` | Edit, commit, push | Access to the git remotes |
+| `master-cache` | The gitfs / git_pillar cache of the master, in place | Read-only | The two cache folders mounted read-only |
+| `salt-api` | The same cache, through a runner | Read-only | The `conductor_git` runner on the master |
+
+`salt-api` is also the fallback, for each repository, when the chosen source can't be used: no
+`CONDUCTOR_*_REPO` with `upstream`, no readable cache with `master-cache`. A remote that is set but
+fails is reported, not replaced. The page shows which source is in use.
+
+Both read-only sources show the files, history, diffs, search and top file of what the master last
+fetched. *Refresh* asks the master to fetch, and each user has their own current branch.
+
+**`master-cache`**: mount `gitfs` and `git_pillar` only. The rest of the cache directory holds
+secrets of the master. The container runs as uid 10001, group 0, which must be able to read them.
+
+```yaml
+    volumes:
+      - /var/cache/salt/master/gitfs:/var/cache/salt/master/gitfs:ro
+      - /var/cache/salt/master/git_pillar:/var/cache/salt/master/git_pillar:ro
+```
+
+**`salt-api`**: copy
+[`salt/extension_modules/runners/conductor_git.py`](salt/extension_modules/runners/conductor_git.py)
+into `<extension_modules>/runners/`, install `git` on the master, and allow `conductor_git.query`
+under `@runner` for users who aren't administrators. Every page takes a few runner calls, and Salt
+stores their results in its job cache, **pillar files included**.
+
+Limits: only branches are shown (not tags), from the root of the repository (`gitfs_root` and
+mountpoints are ignored); files over 512 KiB aren't displayed; the `gitcli` provider of Salt 3008
+fetches a single commit by default, so there is no history.
 
 ## Development
 

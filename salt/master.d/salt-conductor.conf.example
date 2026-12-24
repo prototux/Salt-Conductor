@@ -39,6 +39,7 @@ external_auth:
           - 'jobs.*'
           - 'manage.*'
           - 'cache.grains'
+          - 'conductor_git.query'  # git states and pillar with CONDUCTOR_GIT_SOURCE=salt-api
 
 # --- job cache and event history in PostgreSQL (salt-pip install psycopg2-binary)
 # Tables are created by salt_conductor/schema.sql (Salt Conductor applies it on start).
@@ -62,6 +63,7 @@ git_pillar_base: main
 
 # --- database pillar managed from Salt Conductor --------------------------------
 # Install salt/extension_modules/pillar/conductor_db.py into <extension_modules>/pillar/
+# (and runners/conductor_git.py into <extension_modules>/runners/ for CONDUCTOR_GIT_SOURCE=salt-api)
 extension_modules: /srv/salt-ext
 
 ext_pillar:

@@ -5,9 +5,9 @@ import os
 import re
 
 import yaml
-from flask import Blueprint, current_app, flash, g, jsonify, redirect, render_template, request, url_for
+from flask import Blueprint, current_app, flash, g, jsonify, redirect, render_template, request, session, url_for
 
-from ..core import admin_required, api_errors, audit, audited, json_body, login_required, page_arg, repo, salt
+from ..core import admin_required, api_errors, audit, audited, cache_clear, git_source, json_body, login_required, page_arg, repo, salt, user_key
 from ..gitrepo import TEXT_EXTENSIONS, GitError, redact_url
 from ..salt_utils import TARGET_TYPES, keys
 
@@ -19,14 +19,22 @@ def _author():
     return name, f"{name}@salt-conductor.local"
 
 
-def _deploy(kind):
-    """Make the master pick up pushed commits right away."""
-    out = {}
+def _update_master(kind):
+    """Make the master fetch the remotes right away."""
     if kind == "states":
-        out["fileserver.update"] = salt().runner("fileserver.update", kwarg={"backend": "gitfs"}, timeout=120)
+        out = {"fileserver.update": salt().runner("fileserver.update", kwarg={"backend": "gitfs"}, timeout=120)}
+    else:
+        out = {"git_pillar.update": salt().runner("git_pillar.update", timeout=120)}
+    cache_clear(user_key(f"git:{kind}"))
+    return out
+
+
+def _deploy(kind):
+    """Make the master and the minions pick up pushed commits right away."""
+    out = _update_master(kind)
+    if kind == "states":
         out["sync_all"] = salt().local_async("*", "saltutil.sync_all").get("jid")
     else:
-        out["git_pillar.update"] = salt().runner("git_pillar.update", timeout=120)
         out["refresh_pillar"] = salt().local_async("*", "saltutil.refresh_pillar").get("jid")
     return out
 
@@ -58,11 +66,19 @@ def make_blueprint(kind):
         rp.ensure()
         return rp
 
+    def writable():
+        rp = r()
+        if rp.read_only:
+            raise GitError("This repository is read-only here: Salt Conductor shows the cache of the master "
+                           "(CONDUCTOR_GIT_SOURCE)", 403)
+        return rp
+
     def common_ctx(rp):
         ahead, behind = rp.ahead_behind()
         return {
             "kind": kind, "title": title, "branch": rp.current_branch(), "branches": rp.branches(),
             "changes": rp.status(), "ahead": ahead, "behind": behind, "remote": redact_url(rp.url),
+            "read_only": rp.read_only, "source": rp.source, "fetched": rp.fetched if rp.read_only else None,
         }
 
     def guard(fn):
@@ -73,7 +89,8 @@ def make_blueprint(kind):
             try:
                 return fn(*args, **kwargs)
             except GitError as exc:
-                return render_template("git/error.html", page_title=title, kind=kind, error=str(exc)), 500
+                return render_template("git/error.html", page_title=title, kind=kind, error=str(exc),
+                                       source=git_source(kind)), 500
 
         return wrapper
 
@@ -87,19 +104,19 @@ def make_blueprint(kind):
         if sls:
             base = sls.replace(".", "/")
             for candidate in (f"{base}.sls", f"{base}/init.sls"):
-                if os.path.isfile(rp.safe_path(candidate)[0]):
+                if rp.is_file(candidate):
                     return redirect(url_for(f"{kind}.edit", path=candidate))
         path = request.args.get("path", "").strip("/")
-        full, rel = rp.safe_path(path)
-        if os.path.isfile(full):
-            return redirect(url_for(f"{kind}.edit", path=rel))
-        entries = rp.tree(rel)
+        rp.prefetch(("stat", {"path": path}), ("tree", {"path": path}), ("log", {"path": path or None, "limit": 1, "skip": 0}))
+        if rp.is_file(path):
+            return redirect(url_for(f"{kind}.edit", path=path))
+        entries = rp.tree(path)
         readme = None
         for e in entries:
             if e["type"] == "file" and e["name"].lower() in ("readme.md", "readme", "readme.rst"):
                 readme = rp.read(e["path"])
-        last = rp.log(path=rel or None, limit=1)
-        return render_template("git/browse.html", page_title=title, path=rel, entries=entries, readme=readme,
+        last = rp.log(path=path or None, limit=1)
+        return render_template("git/browse.html", page_title=title, path=path, entries=entries, readme=readme,
                                last_commit=last[0] if last else None, **common_ctx(rp))
 
     @bp.route("/edit")
@@ -108,8 +125,9 @@ def make_blueprint(kind):
     def edit():
         rp = r()
         path = request.args.get("path", "").strip("/")
-        new = request.args.get("new") == "1"
+        new = request.args.get("new") == "1" and not rp.read_only
         content = ""
+        rp.prefetch(("read", {"path": path}), ("log", {"path": path, "limit": 15, "skip": 0}))
         # read before the content: a change in between then refuses the save instead of being lost
         version = "" if new else rp.version(path)
         if not new:
@@ -132,6 +150,8 @@ def make_blueprint(kind):
     @guard
     def changes():
         rp = r()
+        if rp.read_only:
+            return redirect(url_for(f"{kind}.browse"))
         return render_template("git/changes.html", page_title=f"{title} - changes", diff=rp.diff(),
                                auto_deploy=current_app.config["GIT_AUTO_DEPLOY"], **common_ctx(rp))
 
@@ -179,7 +199,7 @@ def make_blueprint(kind):
     @admin_required
     @api_errors
     def api_save():
-        rp = r()
+        rp = writable()
         b = json_body()
         path = (b.get("path") or "").strip("/")
         content = b.get("content", "")
@@ -209,7 +229,7 @@ def make_blueprint(kind):
     @admin_required
     @api_errors
     def api_mkdir():
-        rel = r().mkdir(json_body().get("path", ""))
+        rel = writable().mkdir(json_body().get("path", ""))
         audit(f"git.{kind}.mkdir", rel)
         return jsonify(path=rel)
 
@@ -218,7 +238,7 @@ def make_blueprint(kind):
     @api_errors
     def api_delete():
         path = json_body().get("path", "")
-        r().delete(path)
+        writable().delete(path)
         audit(f"git.{kind}.delete", path)
         return jsonify(ok=True)
 
@@ -227,7 +247,7 @@ def make_blueprint(kind):
     @api_errors
     def api_rename():
         b = json_body()
-        rel = r().rename(b.get("old", ""), b.get("new", ""))
+        rel = writable().rename(b.get("old", ""), b.get("new", ""))
         audit(f"git.{kind}.rename", rel, {"from": b.get("old")})
         return jsonify(path=rel)
 
@@ -235,7 +255,7 @@ def make_blueprint(kind):
     @admin_required
     @api_errors
     def api_commit():
-        rp = r()
+        rp = writable()
         b = json_body()
         if not b.get("branch"):
             raise ValueError("The branch to commit to is required")
@@ -252,7 +272,7 @@ def make_blueprint(kind):
     @api_errors
     def api_discard():
         path = json_body().get("path")
-        r().discard(path)
+        writable().discard(path)
         audit(f"git.{kind}.discard", path or "*")
         return jsonify(ok=True)
 
@@ -260,21 +280,26 @@ def make_blueprint(kind):
     @login_required
     @api_errors
     def api_diff():
-        return jsonify(diff=r().diff(request.args.get("path") or None))
+        return jsonify(diff=writable().diff(request.args.get("path") or None))
 
     @bp.route("/api/pull", methods=["POST"])
     @admin_required
     @api_errors
     def api_pull():
+        rp = r()
         with audited(f"git.{kind}.pull"):
-            out = r().pull()
+            if rp.read_only:
+                _update_master(kind)
+                out = "the master fetched its remotes"
+            else:
+                out = rp.pull()
         return jsonify(output=out)
 
     @bp.route("/api/push", methods=["POST"])
     @admin_required
     @api_errors
     def api_push():
-        rp = r()
+        rp = writable()
         with audited(f"git.{kind}.push", rp.current_branch()):
             rp.push()
         out = {"pushed": True}
@@ -291,11 +316,19 @@ def make_blueprint(kind):
         return jsonify(out)
 
     @bp.route("/api/checkout", methods=["POST"])
-    @admin_required
+    @login_required
     @api_errors
     def api_checkout():
+        rp = r()
         branch = json_body().get("branch", "")
-        r().checkout(branch)
+        if rp.read_only:  # only changes what this user sees
+            if branch not in rp.branches():
+                raise GitError("Unknown branch")
+            session[f"branch_{kind}"] = branch
+            return jsonify(ok=True)
+        if not g.user["is_admin"]:  # everybody shares the working copy
+            raise GitError("Administrator permissions required", 403)
+        rp.checkout(branch)
         audit(f"git.{kind}.checkout", branch)
         return jsonify(ok=True)
 
@@ -304,7 +337,7 @@ def make_blueprint(kind):
     @api_errors
     def api_branch():
         b = json_body()
-        r().create_branch(b.get("name", ""), b.get("start") or None)
+        writable().create_branch(b.get("name", ""), b.get("start") or None)
         audit(f"git.{kind}.branch", b.get("name"))
         return jsonify(ok=True)
 
@@ -312,7 +345,7 @@ def make_blueprint(kind):
     @admin_required
     @api_errors
     def api_revert():
-        rp = r()
+        rp = writable()
         name, email = _author()
         sha = rp.revert(json_body().get("sha", ""), name, email)
         audit(f"git.{kind}.revert", sha)
