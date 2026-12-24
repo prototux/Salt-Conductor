@@ -26,7 +26,7 @@
 {% block scripts %}
 <script src="{{ url_for('static', filename='vendor/chartjs/chart.umd.js') }}"></script>
 <script src="{{ url_for('static', filename='js/charts.js') }}"></script>
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function () {
     let chart = null;
     async function explore(refresh) {

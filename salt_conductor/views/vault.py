@@ -2,7 +2,7 @@
 
 from flask import Blueprint, current_app, jsonify, render_template, request
 
-from ..core import admin_required, api_errors, audit, bao, json_body
+from ..core import admin_required, api_errors, audit, audited, bao, json_body
 from ..openbao import OpenBaoError
 from ..salt_utils import keys
 
@@ -100,8 +100,8 @@ def api_write():
         # keys submitted without a value keep their current value
         current = (bao().read(mount, path) or {}).get("data", {})
         data = {k: (current.get(k) if v is None else v) for k, v in data.items()}
-    bao().write(mount, path, data)
-    audit("vault.write", f"{mount}/{path}", {"keys": sorted(data)})
+    with audited("vault.write", f"{mount}/{path}", {"keys": sorted(data)}):
+        bao().write(mount, path, data)
     return jsonify(ok=True)
 
 
@@ -111,8 +111,8 @@ def api_write():
 def api_delete():
     mount = request.args.get("mount") or _cfg()[0]
     path = request.args.get("path", "")
-    bao().delete(mount, path)
-    audit("vault.delete", f"{mount}/{path}")
+    with audited("vault.delete", f"{mount}/{path}"):
+        bao().delete(mount, path)
     return jsonify(ok=True)
 
 
@@ -122,8 +122,8 @@ def api_delete():
 def api_rollback():
     b = json_body()
     mount = b.get("mount") or _cfg()[0]
-    bao().rollback(mount, b.get("path", ""), b.get("version"))
-    audit("vault.rollback", f"{mount}/{b.get('path')}", {"version": b.get("version")})
+    with audited("vault.rollback", f"{mount}/{b.get('path')}", {"version": b.get("version")}):
+        bao().rollback(mount, b.get("path", ""), b.get("version"))
     return jsonify(ok=True)
 
 
@@ -142,8 +142,8 @@ def api_policy_write():
     name = (b.get("name") or "").strip()
     if not name or name in ("root", "default"):
         raise ValueError("Invalid policy name")
-    bao().write_policy(name, b.get("rules", ""))
-    audit("vault.policy.write", name)
+    with audited("vault.policy.write", name):
+        bao().write_policy(name, b.get("rules", ""))
     return jsonify(ok=True)
 
 
@@ -153,8 +153,8 @@ def api_policy_write():
 def api_policy_delete(name):
     if name in ("root", "default"):
         raise ValueError("Built-in policies cannot be deleted")
-    bao().delete_policy(name)
-    audit("vault.policy.delete", name)
+    with audited("vault.policy.delete", name):
+        bao().delete_policy(name)
     return jsonify(ok=True)
 
 
@@ -165,11 +165,9 @@ def api_onboard():
     """Create the per-minion policy (and an empty secret path) used by the vault ext_pillar."""
     mount, prefix = _cfg()
     minions = json_body().get("minions") or []
-    done = []
-    for m in minions:
-        bao().write_policy(f"saltstack/{m}", MINION_POLICY.format(mount=mount, prefix=prefix, minion=m))
-        if bao().read(mount, f"{prefix}/minions/{m}") is None:
-            bao().write(mount, f"{prefix}/minions/{m}", {"managed_by": "salt-conductor"})
-        done.append(m)
-    audit("vault.onboard", ",".join(done))
-    return jsonify(done=done)
+    with audited("vault.onboard", ",".join(minions)):
+        for m in minions:
+            bao().write_policy(f"saltstack/{m}", MINION_POLICY.format(mount=mount, prefix=prefix, minion=m))
+            if bao().read(mount, f"{prefix}/minions/{m}") is None:
+                bao().write(mount, f"{prefix}/minions/{m}", {"managed_by": "salt-conductor"})
+    return jsonify(done=minions)

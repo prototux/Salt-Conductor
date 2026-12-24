@@ -1,6 +1,6 @@
 from flask import Blueprint, abort, jsonify, render_template, request
 
-from ..core import api_errors, audit, json_body, login_required, salt
+from ..core import api_errors, audited, json_body, login_required, page_arg, salt
 from ..salt_utils import jid_to_datetime, job_detail, job_list, summarize_state
 
 bp = Blueprint("jobs", __name__)
@@ -13,7 +13,7 @@ PER_PAGE = 40
 def index():
     filters = {k: request.args.get(k, "").strip() for k in ("fun", "user", "target", "minion", "status", "jid")}
     filters["show_internal"] = request.args.get("internal") == "1"
-    page = max(int(request.args.get("page", 1) or 1), 1)
+    page = page_arg()
     rows, total = job_list(filters, limit=PER_PAGE, offset=(page - 1) * PER_PAGE)
     return render_template("jobs/index.html", page_title="Job history", rows=rows, total=total, page=page,
                            per_page=PER_PAGE, filters=filters)
@@ -90,7 +90,7 @@ def active():
 @login_required
 @api_errors
 def api_active():
-    ret = salt().runner("jobs.active", _timeout=60) or {}
+    ret = salt().runner("jobs.active", timeout=60) or {}
     return jsonify(ret if isinstance(ret, dict) else {})
 
 
@@ -101,6 +101,6 @@ def api_kill(jid):
     body = json_body()
     tgt = body.get("tgt") or "*"
     tgt_type = body.get("tgt_type", "glob")
-    ret = salt().local(tgt, "saltutil.kill_job", arg=[jid], tgt_type=tgt_type, timeout=10)
-    audit("job.kill", jid, {"tgt": tgt})
+    with audited("job.kill", jid, {"tgt": tgt}):
+        ret = salt().local(tgt, "saltutil.kill_job", arg=[jid], tgt_type=tgt_type, timeout=10)
     return jsonify(result=ret)

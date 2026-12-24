@@ -16,7 +16,7 @@
 <div class="card"><div class="card-body" id="diff"></div></div>
 {% endblock %}
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 document.getElementById('diff').appendChild(SW.renderDiff({{ c.diff|tojson }}));
 document.querySelector('[data-revert]').addEventListener('click', async e => {
     if (!(await SW.confirm('Revert this commit?', 'A new commit undoing it will be created and pushed.', 'Revert', 'btn-warning'))) return;

@@ -46,7 +46,7 @@
 </div>
 {% endblock %}
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 document.getElementById('run').addEventListener('click', async e => {
     const mods = document.querySelector('[name=orch]:checked')?.value;
     const test = document.getElementById('test').checked;

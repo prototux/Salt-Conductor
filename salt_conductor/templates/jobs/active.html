@@ -15,7 +15,7 @@
 </div>
 {% endblock %}
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function () {
     const tb = document.getElementById('active-body');
     function load() {

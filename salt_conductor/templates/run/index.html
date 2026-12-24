@@ -123,7 +123,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function () {
     const $ = id => document.getElementById(id);
     const form = $('run-form');

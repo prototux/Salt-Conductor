@@ -308,11 +308,11 @@
             } else if (value === false) {
                 failed = true;
             }
-            if (retcode !== null) badges += ` <span class="badge ${retcode === 0 ? 'badge-soft-primary' : 'badge-soft-danger'}">retcode ${retcode}</span>`;
+            if (retcode !== null) badges += ` <span class="badge ${retcode === 0 ? 'badge-soft-primary' : 'badge-soft-danger'}">retcode ${SW.esc(retcode)}</span>`;
             card.innerHTML = `
                 <div class="mr-head">
                     <span class="status-dot ${failed ? 'down' : 'up'}"></span>
-                    <a class="fw-semibold" href="/minions/${encodeURIComponent(m)}" onclick="event.stopPropagation()">${SW.esc(m)}</a>
+                    <a class="fw-semibold" href="/minions/${encodeURIComponent(m)}">${SW.esc(m)}</a>
                     <span class="ms-2 d-flex flex-wrap gap-1 align-items-center">${badges}</span>
                     <button class="btn btn-sm btn-light ms-auto copy-btn" title="Copy JSON"><i class="ti ti-copy"></i></button>
                     <i class="ti ti-chevron-down text-muted"></i>
@@ -320,6 +320,7 @@
                 <div class="mr-body"></div>`;
             card.querySelector('.mr-body').appendChild(SW.renderValue(value, opts));
             card.querySelector('.mr-head').addEventListener('click', () => card.classList.toggle('collapsed'));
+            card.querySelector('.mr-head a').addEventListener('click', e => e.stopPropagation());
             card.querySelector('.copy-btn').addEventListener('click', e => {
                 e.stopPropagation();
                 navigator.clipboard?.writeText(JSON.stringify(value, null, 2));
@@ -328,6 +329,38 @@
             if (minions.length > 8 && !failed) card.classList.add('collapsed');
             container.appendChild(card);
         }
+    };
+
+    /* One cmd.run_all return in the remote shell. Everything in it comes from the minion. */
+    SW.shellOutput = function (minion, r, multi) {
+        if (!r || typeof r !== 'object') return `<span class="host">${SW.esc(minion)}:</span> <span class="err">${SW.esc(r)}</span>`;
+        return `${multi ? `<span class="host">${SW.esc(minion)}</span> ` : ''}${r.retcode ? `<span class="err">(exit ${SW.esc(r.retcode)})</span>` : ''}`
+            + `<pre class="m-0 text-reset" style="white-space:pre-wrap">${SW.esc(r.stdout || '')}${r.stderr ? `<span class="err">${SW.esc(r.stderr)}</span>` : ''}</pre>`;
+    };
+
+    function tagClass(tag) {
+        if (/\/ret\//.test(tag)) return 'primary';
+        if (/\/new$/.test(tag)) return 'secondary';
+        if (/auth/.test(tag)) return 'warning';
+        if (/presence|start/.test(tag)) return 'info';
+        if (/error|fail/.test(tag)) return 'danger';
+        return 'dark';
+    }
+
+    /* One event of the Salt bus: minions can send any tag and data. */
+    SW.eventRow = function (ev, when) {
+        const d = document.createElement('div');
+        d.className = 'event-row';
+        const data = ev.data || {};
+        const summary = data.fun ? `${data.fun}${data.id ? ' ← ' + data.id : ''}${data.tgt ? ' → ' + (Array.isArray(data.tgt) ? data.tgt.join(',') : data.tgt) : ''}${data.success === false ? ' ✗' : ''}` : (data.id || '');
+        d.innerHTML = `<div class="d-flex gap-2 align-items-center cursor-pointer">
+            <span class="text-muted fs-xxs font-monospace" style="width:70px">${SW.esc(when)}</span>
+            <span class="badge badge-soft-${tagClass(ev.tag)} ev-tag text-truncate" style="max-width:55%">${SW.esc(ev.tag)}</span>
+            <span class="text-truncate text-muted">${SW.esc(summary)}</span>
+            ${data.jid ? `<a class="ms-auto font-monospace fs-xxs" href="/jobs/${encodeURIComponent(data.jid)}">${SW.esc(data.jid)}</a>` : ''}</div>
+            <pre class="output">${SW.esc(JSON.stringify(data, null, 2))}</pre>`;
+        d.firstElementChild.addEventListener('click', e => { if (!e.target.closest('a')) d.classList.toggle('open'); });
+        return d;
     };
 
     // ------------------------------------------------------------- layout
@@ -401,6 +434,9 @@
             form.requestSubmit ? form.requestSubmit(e.submitter) : form.submit();
         }
     });
+
+    // <input data-autosubmit>: submit the form as soon as the value changes
+    document.addEventListener('change', e => { if (e.target.matches('[data-autosubmit]')) e.target.form.requestSubmit(); });
 
     // quick client-side table filter: <input data-filter-table="#tbl">
     document.querySelectorAll('[data-filter-table]').forEach(input => {

@@ -5,3 +5,5 @@ venv/
 .env
 /data/
 demo/data/
+.pytest_cache/
+.ruff_cache/

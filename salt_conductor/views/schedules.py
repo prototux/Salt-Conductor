@@ -1,6 +1,6 @@
 from flask import Blueprint, jsonify, render_template, request
 
-from ..core import api_errors, audit, json_body, login_required, salt
+from ..core import api_errors, audited, json_body, login_required, salt
 from ..salt_utils import TARGET_TYPES, keys, parse_args
 
 bp = Blueprint("schedules", __name__)
@@ -51,9 +51,9 @@ def api_add():
         job["splay"] = int(b["splay"])
     if b.get("return_job") is False:
         job["return_job"] = False
-    ret = salt().local(b.get("tgt", "*"), "schedule.add", arg=[name], kwarg=job, tgt_type=b.get("tgt_type", "glob"),
-                       timeout=15)
-    audit("schedule.add", b.get("tgt", "*"), dict(job, name=name))
+    with audited("schedule.add", b.get("tgt", "*"), dict(job, name=name)):
+        ret = salt().local(b.get("tgt", "*"), "schedule.add", arg=[name], kwarg=job,
+                           tgt_type=b.get("tgt_type", "glob"), timeout=15)
     return jsonify(result=ret)
 
 
@@ -67,6 +67,6 @@ def api_op(op):
         raise ValueError("Unknown operation")
     b = json_body()
     kwarg = {"persist": True} if op in ("delete", "enable", "disable") else {}
-    ret = salt().local(b.get("minions"), funcs[op], arg=[b.get("name")], kwarg=kwarg, tgt_type="list", timeout=15)
-    audit(f"schedule.{op}", b.get("minions"), {"name": b.get("name")})
+    with audited(f"schedule.{op}", b.get("minions"), {"name": b.get("name")}):
+        ret = salt().local(b.get("minions"), funcs[op], arg=[b.get("name")], kwarg=kwarg, tgt_type="list", timeout=15)
     return jsonify(result=ret)

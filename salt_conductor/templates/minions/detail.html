@@ -207,7 +207,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function () {
     const MID = {{ mid|tojson }};
     const base = '/api/minions/' + encodeURIComponent(MID);

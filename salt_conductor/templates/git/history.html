@@ -31,7 +31,7 @@
 </div>
 {% endblock %}
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 document.querySelectorAll('[data-revert]').forEach(b => b.addEventListener('click', async () => {
     if (!(await SW.confirm('Revert commit ' + b.dataset.revert.slice(0, 8) + '?', 'A new commit undoing it will be created and pushed.', 'Revert', 'btn-warning'))) return;
     const r = await SW.api(GIT_API + '/revert', { body: { sha: b.dataset.revert } });

@@ -27,7 +27,7 @@
 </div>
 {% endblock %}
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function () {
     let kind = 'exec', funcs = [];
     const list = document.getElementById('mod-list');

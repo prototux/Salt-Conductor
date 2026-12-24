@@ -6,13 +6,17 @@ import os
 import secrets
 from datetime import datetime, timedelta, timezone
 
+import psycopg
 from flask import Flask, g, jsonify, render_template, request
 from markupsafe import Markup, escape
+from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from . import db
 from .config import Config
-from .core import check_csrf, csrf_token, has_perm, load_user
+from .core import cached, check_csrf, csrf_token, load_user, only_user, user_key, wants_json
+from .salt_utils import jid_to_datetime, keys
+from .saltapi import SaltAPIError, SaltAuthError
 
 
 def create_app(config_object=Config):
@@ -51,11 +55,16 @@ def create_app(config_object=Config):
         load_user()
         return check_csrf()
 
+    @app.after_request
+    def _headers(resp):
+        _security_headers(resp)
+        return resp
+
     @app.context_processor
     def _ctx():
         return {
             "csrf_token": csrf_token,
-            "has_perm": has_perm,
+            "csp_nonce": _csp_nonce,
             "site_name": app.config["SITE_NAME"],
             "short_name": app.config["SHORT_NAME"],
             "now": datetime.now(timezone.utc),
@@ -64,30 +73,58 @@ def create_app(config_object=Config):
 
     register_filters(app)
 
-    @app.errorhandler(403)
-    def _forbidden(err):
-        return render_template("error.html", code=403, title="Forbidden", message=str(err.description)), 403
+    _register_error_handlers(app)
+    return app
 
-    @app.errorhandler(404)
-    def _notfound(err):
-        return render_template("error.html", code=404, title="Page not found",
-                               message="The page you are looking for does not exist."), 404
 
-    from .saltapi import SaltAPIError, SaltAuthError  # pylint: disable=import-outside-toplevel
+def _error(code, title, message):
+    if wants_json():
+        return jsonify(error=message), code
+    return render_template("error.html", code=code, title=title, message=message), code
+
+
+def _register_error_handlers(app):
+    messages = {404: "The page you are looking for does not exist.",
+                500: "Unexpected error, see the Salt Conductor log."}
+
+    @app.errorhandler(HTTPException)
+    def _http_error(err):
+        if err.code is None or err.code < 400:  # redirects are HTTP exceptions too
+            return err
+        return _error(err.code, err.name, messages.get(err.code, str(err.description)))
+
+    @app.errorhandler(psycopg.OperationalError)
+    def _database_error(err):
+        app.logger.error("database unavailable: %s", err)
+        return _error(503, "Database unavailable", "Salt Conductor cannot reach its PostgreSQL database.")
 
     @app.errorhandler(SaltAPIError)
     def _salt_error(err):
         if isinstance(err, SaltAuthError) or err.status == 403:
-            return render_template("error.html", code=403, title="Not allowed",
-                                   message="Salt external_auth denied an operation needed by this page for your "
-                                           "account."), 403
-        return render_template("error.html", code=502, title="Salt API error", message=str(err)), 502
+            return _error(403, "Not allowed",
+                          "Salt external_auth denied an operation needed by this page for your account.")
+        return _error(502, "Salt API error", str(err))
 
-    @app.errorhandler(400)
-    def _badreq(err):
-        return render_template("error.html", code=400, title="Bad request", message=str(err.description)), 400
 
-    return app
+def _csp_nonce():
+    if "csp_nonce" not in g:
+        g.csp_nonce = secrets.token_urlsafe(16)
+    return g.csp_nonce
+
+
+def _security_headers(resp):
+    """The pages show data sent by minions: if some of it ever reaches the HTML unescaped, the
+    Content-Security-Policy keeps it from running as a script with the user's rights."""
+    resp.headers["Content-Security-Policy"] = (
+        f"default-src 'self'; script-src 'self' 'nonce-{_csp_nonce()}'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    )
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "same-origin"
+    if request.endpoint != "static":
+        # job results and revealed secrets must not stay in browser or proxy caches
+        resp.headers["Cache-Control"] = "no-store"
 
 
 def _persistent_secret_key(data_dir):
@@ -111,9 +148,6 @@ def _persistent_secret_key(data_dir):
 
 def _nav_counters():
     """Counters shown in the topbar/side menu (cheap, cached)."""
-    from .core import cached  # pylint: disable=import-outside-toplevel
-    from .salt_utils import keys  # pylint: disable=import-outside-toplevel
-
     out = {"pending_keys": 0, "failed_jobs": 0, "failed_list": []}
     try:
         out["pending_keys"] = len(keys().get("minions_pre", []))
@@ -126,12 +160,15 @@ def _nav_counters():
             SELECT r.jid, r.id, r.fun, r.alter_time FROM conductor_returns r
             WHERE NOT r.ok AND r.alter_time > now() - interval '24 hours'
               AND r.fun NOT LIKE 'runner.vault.%%'
+              AND (%(user)s::text IS NULL
+                   OR EXISTS (SELECT 1 FROM conductor_jobs j WHERE j.jid = r.jid AND j."user" = %(user)s))
             ORDER BY r.alter_time DESC LIMIT 50
-            """
+            """,
+            {"user": only_user()},
         )
 
     try:
-        rows = cached("nav_failed", 15, failed)
+        rows = cached(user_key("nav_failed"), 15, failed)
         out["failed_jobs"] = len(rows)
         out["failed_list"] = rows[:6]
     except Exception:  # pylint: disable=broad-except
@@ -186,7 +223,5 @@ def register_filters(app):
 
     @app.template_filter("jid_time")
     def jid_time(jid):
-        from .salt_utils import jid_to_datetime  # pylint: disable=import-outside-toplevel
-
         value = jid_to_datetime(jid)
         return value.strftime("%Y-%m-%d %H:%M:%S") if value else ""

@@ -2,10 +2,12 @@
 
 import contextlib
 import fcntl
+import hashlib
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 
 TEXT_EXTENSIONS = {
     ".sls", ".jinja", ".j2", ".yml", ".yaml", ".json", ".py", ".sh", ".conf", ".cfg",
@@ -15,7 +17,34 @@ TEXT_EXTENSIONS = {
 
 
 class GitError(Exception):
-    pass
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+def redact_url(url):
+    """Hide the password of a URL. Over http(s) the user name is often the token itself."""
+    scheme, sep, rest = (url or "").partition("://")
+    authority, slash, path = rest.partition("/")
+    if not sep or "@" not in authority:
+        return url
+    creds, host = authority.rsplit("@", 1)
+    user, colon, _ = creds.partition(":")
+    if scheme in ("http", "https"):
+        creds = "***"
+    elif colon:
+        creds = f"{user}:***"
+    return f"{scheme}://{creds}@{host}{slash}{path}"
+
+
+def content_id(data):
+    """Identifies a version of a file ("" when it doesn't exist), to detect concurrent edits."""
+    return "" if data is None else hashlib.sha256(data).hexdigest()
+
+
+def _author_env(name, email):
+    return {"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
+            "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email}
 
 
 class GitRepo:
@@ -47,20 +76,27 @@ class GitRepo:
             GIT_TERMINAL_PROMPT="0",
             LC_ALL="C",
             GIT_CONFIG_GLOBAL=self._global_config(),
+            # A file name is never a pattern. Not for the other commands: "stash" uses patterns internally.
+            GIT_LITERAL_PATHSPECS="1" if "--" in args else "0",
         )
         if env:
             run_env.update(env)
-        proc = subprocess.run(
-            ["git", *args],
-            cwd=cwd or self.workdir,
-            capture_output=True,
-            text=True,
-            env=run_env,
-            timeout=timeout,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                ["git", *args],
+                cwd=cwd or self.workdir,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",  # old commits and files can be in any encoding
+                env=run_env,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise GitError(f"git {args[0]} timed out after {timeout} s", 504) from exc
         if check and proc.returncode != 0:
-            raise GitError((proc.stderr or proc.stdout).strip() or f"git {args[0]} failed")
+            error = (proc.stderr or proc.stdout).strip() or f"git {args[0]} failed"
+            raise GitError(error.replace(self.url, redact_url(self.url)) if self.url else error)
         return proc.stdout
 
     @contextlib.contextmanager
@@ -113,7 +149,7 @@ class GitRepo:
         return sorted(names, key=lambda b: (b != self.default_branch, b))
 
     def checkout(self, branch):
-        if not re.match(r"^[\w./-]+$", branch):
+        if not re.match(r"^\w[\w./-]*$", branch):
             raise GitError("Invalid branch name")
         with self.lock():
             local = self._git("branch", "--list", branch).strip()
@@ -125,13 +161,11 @@ class GitRepo:
     def create_branch(self, name, start=None):
         if not re.match(r"^[A-Za-z0-9][\w.-]*$", name):
             raise GitError("Invalid branch name (letters, digits, '.', '_' and '-')")
+        if start and not re.match(r"^\w[\w./-]*$", start):
+            raise GitError("Invalid starting point")
         with self.lock():
             self._git("checkout", "-b", name, start or "HEAD")
             self._git("push", "-u", "origin", name, timeout=120)
-
-    def fetch(self):
-        with self.lock():
-            self._git("fetch", "--prune", "origin", timeout=120)
 
     def pull(self):
         with self.lock():
@@ -139,15 +173,29 @@ class GitRepo:
             branch = self.current_branch()
             if not self._git("ls-remote", "--heads", "origin", branch).strip():
                 return "Branch has no upstream yet"
-            dirty = bool(self.status())
-            if dirty:
-                self._git("stash", "push", "--include-untracked", "-m", "conductor-autostash")
+            if not self.status():
+                return self._git("merge", "--ff-only", f"origin/{branch}").strip()
+
+            before = self._git("rev-parse", "HEAD").strip()
+            self._git("reset", "-q")  # stash refuses files only known with "add -N"
+            self._git("stash", "push", "--include-untracked", "-m", "conductor-autostash")
             try:
-                out = self._git("merge", "--ff-only", f"origin/{branch}")
-            finally:
-                if dirty:
-                    self._git("stash", "pop", check=False)
-            return out.strip()
+                out = self._git("merge", "--ff-only", f"origin/{branch}").strip()
+            except GitError:
+                self._git("stash", "pop")
+                raise
+            try:
+                self._git("stash", "pop")
+            except GitError as exc:
+                # Conflict: go back to the state before the pull rather than leave conflict markers
+                # in files that could be deployed. Everything uncommitted is in the stash.
+                self._git("reset", "-q", "--hard", before)
+                self._git("clean", "-fdq")
+                self._git("stash", "pop")
+                raise GitError("Nothing was pulled: the remote changed files that also have uncommitted changes "
+                               "here. Commit or discard them first.", 409) from exc
+            self._git("reset", "-q")
+            return out
 
     def ahead_behind(self):
         branch = self.current_branch()
@@ -155,6 +203,13 @@ class GitRepo:
         if len(out) == 2:
             return int(out[0]), int(out[1])
         return 0, 0
+
+    def _check_branch(self, expected):
+        """Call with the lock held: a branch switch must not slip in after the check."""
+        current = self.current_branch()
+        if current != expected:
+            raise GitError(f"The repository was switched from {expected} to {current} since you opened this page. "
+                           "Reload it before saving.", 409)
 
     # -- files ------------------------------------------------------------
     def tree(self, path=""):
@@ -214,25 +269,48 @@ class GitRepo:
             data = fh.read()
         if b"\0" in data[:8000]:
             return None
-        return data.decode("utf-8", errors="replace")
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            return None  # saving it back as UTF-8 would corrupt it
 
-    def write(self, path, content):
+    def version(self, path):
+        """Identifies the current content of a file, see write()."""
+        full, _ = self.safe_path(path)
+        try:
+            with open(full, "rb") as fh:
+                return content_id(fh.read())
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+            return content_id(None)
+
+    def write(self, path, content, branch, version):
+        """Save a file that was opened as `version` on `branch`.
+
+        The working copy is shared by all users: the save is refused if the file or the checked out
+        branch changed in the meantime, instead of silently dropping somebody's work.
+        Returns the relative path and the new version.
+        """
         full, rel = self.safe_path(path)
         if not rel:
             raise GitError("Invalid file name")
         with self.lock():
+            self._check_branch(branch)
+            if self.version(rel) != version:
+                raise GitError(f"{rel} was changed by somebody else since you opened it. Copy your text, "
+                               "reload the page and apply your changes again.", 409)
             os.makedirs(os.path.dirname(full), exist_ok=True)
-            with open(full, "w", encoding="utf-8", newline="\n") as fh:
-                fh.write(content.replace("\r\n", "\n"))
-        return rel
+            data = content.replace("\r\n", "\n").encode()
+            with open(full, "wb") as fh:
+                fh.write(data)
+        return rel, content_id(data)
 
     def mkdir(self, path):
         full, rel = self.safe_path(path)
-        os.makedirs(full, exist_ok=True)
-        # git doesn't track empty dirs
-        keep = os.path.join(full, ".gitkeep")
-        if not os.listdir(full):
-            open(keep, "w", encoding="utf-8").close()
+        with self.lock():
+            os.makedirs(full, exist_ok=True)
+            # git doesn't track empty dirs
+            if not os.listdir(full):
+                open(os.path.join(full, ".gitkeep"), "w", encoding="utf-8").close()
         return rel
 
     def delete(self, path):
@@ -246,39 +324,43 @@ class GitRepo:
                 os.remove(full)
 
     def rename(self, old, new):
-        src, _ = self.safe_path(old)
+        src, src_rel = self.safe_path(old)
         dst, rel = self.safe_path(new)
-        if os.path.exists(dst):
-            raise GitError("Destination already exists")
         with self.lock():
+            if not src_rel or not os.path.exists(src):
+                raise GitError("File not found")
+            if os.path.exists(dst):
+                raise GitError("Destination already exists")
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             os.rename(src, dst)
         return rel
 
     # -- changes ----------------------------------------------------------
     def status(self):
-        out = self._git("status", "--porcelain=v1", "-uall")
+        # -z: file names as they are, instead of quoted and escaped
+        fields = iter(self._git("status", "--porcelain=v1", "-uall", "-z").split("\0"))
         changes = []
-        for line in out.splitlines():
-            if len(line) < 4:
+        for field in fields:
+            if len(field) < 4:
                 continue
-            code, path = line[:2], line[3:]
-            if " -> " in path:
-                path = path.split(" -> ", 1)[1]
-            path = path.strip('"')
-            code = code.strip() or "M"
-            status = {"??": "A", "A": "A", "D": "D", "R": "R"}.get(code, code[0])
-            changes.append({"path": path, "status": status})
+            code, path = field[:2].strip() or "M", field[3:]
+            if code[0] in "RC":
+                next(fields, None)  # the original name follows in its own field
+            changes.append({"path": path, "status": "A" if code == "??" else code[0]})
         return changes
 
     def diff(self, path=None):
-        with self.lock():
-            # intent-to-add so new files show in the diff
-            self._git("add", "-N", "--", path or ".", check=False)
-            args = ["diff", "--no-color", "HEAD"]
-            if path:
-                args += ["--", path]
-            return self._git(*args, check=False)
+        """Uncommitted changes, new files included."""
+        with self.lock(), tempfile.TemporaryDirectory() as tmp:
+            # "add -N" makes the new files show up; done on a copy of the index because stash and
+            # other commands don't work with such entries
+            index = os.path.join(tmp, "index")
+            real = os.path.join(self.workdir, ".git", "index")
+            if os.path.exists(real):
+                shutil.copyfile(real, index)
+            env = {"GIT_INDEX_FILE": index}
+            self._git("add", "-N", "--", path or ".", check=False, env=env)
+            return self._git("diff", "--no-color", "HEAD", "--", path or ".", check=False, env=env)
 
     def discard(self, path=None):
         with self.lock():
@@ -287,23 +369,19 @@ class GitRepo:
             self._git("checkout", "--", target, check=False)
             self._git("clean", "-fdq", "--", target, check=False)
 
-    def commit(self, message, author_name, author_email, paths=None):
+    def commit(self, message, author_name, author_email, branch, paths=None):
         if not message.strip():
             raise GitError("A commit message is required")
         with self.lock():
+            self._check_branch(branch)
+            self._git("reset", "-q")  # commit the given paths only, not what was staged before
             if paths:
                 self._git("add", "-A", "--", *paths)
             else:
                 self._git("add", "-A")
             if not self._git("diff", "--cached", "--name-only").strip():
                 raise GitError("Nothing to commit")
-            env = {
-                "GIT_AUTHOR_NAME": author_name,
-                "GIT_AUTHOR_EMAIL": author_email,
-                "GIT_COMMITTER_NAME": author_name,
-                "GIT_COMMITTER_EMAIL": author_email,
-            }
-            self._git("commit", "-q", "-m", message, env=env)
+            self._git("commit", "-q", "-m", message, env=_author_env(author_name, author_email))
             return self._git("rev-parse", "HEAD").strip()
 
     def push(self):
@@ -312,27 +390,19 @@ class GitRepo:
             return self._git("push", "origin", f"{branch}:{branch}", timeout=120)
 
     # -- history ------------------------------------------------------------
-    def log(self, path=None, limit=50, skip=0, branch=None):
-        fmt = "%H%x1f%h%x1f%an%x1f%ae%x1f%at%x1f%s%x1e"
+    def log(self, path=None, limit=50, skip=0):
+        # %x1e starts each commit: --shortstat prints its line after the formatted text
+        fmt = "%x1e%H%x1f%h%x1f%an%x1f%ae%x1f%at%x1f%s"
         args = ["log", f"--max-count={limit}", f"--skip={skip}", f"--format={fmt}", "--shortstat"]
-        if branch:
-            args.append(branch)
         if path:
             args += ["--", path]
         out = self._git(*args, check=False)
         commits = []
-        for chunk in out.split("\x1e"):
-            chunk = chunk.strip()
-            if not chunk:
-                continue
+        for chunk in out.split("\x1e")[1:]:
             head, _, stat = chunk.partition("\n")
-            parts = head.split("\x1f")
-            if len(parts) < 6:
-                continue
-            commits.append({
-                "sha": parts[0], "short": parts[1], "author": parts[2], "email": parts[3],
-                "time": int(parts[4]), "subject": parts[5], "stat": stat.strip(),
-            })
+            sha, short, author, email, time, subject = head.split("\x1f", 5)
+            commits.append({"sha": sha, "short": short, "author": author, "email": email, "time": int(time),
+                            "subject": subject, "stat": stat.strip()})
         return commits
 
     def show(self, sha):
@@ -355,12 +425,16 @@ class GitRepo:
     def revert(self, sha, author_name, author_email):
         if not re.match(r"^[0-9a-fA-F]{4,40}$", sha):
             raise GitError("Invalid commit id")
-        env = {
-            "GIT_AUTHOR_NAME": author_name, "GIT_AUTHOR_EMAIL": author_email,
-            "GIT_COMMITTER_NAME": author_name, "GIT_COMMITTER_EMAIL": author_email,
-        }
         with self.lock():
-            self._git("revert", "--no-edit", sha, env=env)
+            try:
+                self._git("revert", "--no-edit", sha, env=_author_env(author_name, author_email))
+            except GitError as exc:
+                if not os.path.exists(os.path.join(self.workdir, ".git", "REVERT_HEAD")):
+                    raise  # git refused to start
+                # don't leave the shared working copy in the middle of a revert
+                self._git("revert", "--abort")
+                raise GitError(f"This commit cannot be reverted automatically: later commits changed the same "
+                               f"lines. Nothing was changed.\n{exc}", 409) from exc
             return self._git("rev-parse", "HEAD").strip()
 
     def grep(self, pattern, limit=200):

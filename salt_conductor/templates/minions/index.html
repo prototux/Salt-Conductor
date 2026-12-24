@@ -61,7 +61,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function () {
     const tbody = document.querySelector('#minions-table tbody');
     const selCount = document.getElementById('sel-count');

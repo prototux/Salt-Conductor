@@ -59,7 +59,7 @@
 </div>
 {% endblock %}
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function () {
     const sel = () => [...document.querySelectorAll('.cmp:checked')].map(c => c.value);
     const rem = document.getElementById('remediate');

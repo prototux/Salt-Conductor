@@ -85,7 +85,7 @@
 </div>
 {% endblock %}
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function () {
     document.getElementById('load-versions').addEventListener('click', async e => {
         e.stopPropagation();

@@ -86,8 +86,18 @@ Salt's `ldap` eauth does the work (see `demo/salt/master.d/50-ldap.conf`):
   limited by the user's `external_auth` ACL.
 * Git pushes, the database pillar and OpenBao use Salt Conductor's own credentials, so writing
   to them (and revealing secrets) requires a **Salt administrator**: an ACL containing `.*`,
-  `@wheel` and `@runner`. Other users get read-only views and only see their own audit entries.
-* CSRF protection on every state-changing request, audit trail in PostgreSQL.
+  `@wheel` and `@runner`. Other users get read-only views.
+* The job cache and the event bus hold the results of everybody's commands (revealed pillars
+  included) and Salt doesn't restrict who reads them. Salt Conductor does: administrators see
+  everything, other users only their own jobs, events and audit entries. Jobs are matched on
+  the user name, the only owner Salt records: don't give the same name to different people in
+  two eauth backends.
+* Users who can reach salt-api directly are not subject to that restriction: keep it reachable
+  from Salt Conductor only.
+* The git repositories can be read by every user, git pillar included: keep secrets in OpenBao
+  or in *sensitive* database pillar entries.
+* CSRF protection on every state-changing request, Content-Security-Policy, and an audit trail in
+  PostgreSQL of every action, failed ones and refused logins included.
 
 ### Terminology
 
@@ -130,6 +140,18 @@ CONDUCTOR_PILLAR_REPO=file://$PWD/demo/data/git/pillar.git \
 CONDUCTOR_OPENBAO_TOKEN=root \
   .venv/bin/flask --app 'salt_conductor:create_app()' run --debug
 ```
+
+Tests need a disposable PostgreSQL database (they empty its tables), git, and Node.js for the
+browser code:
+
+```sh
+.venv/bin/pip install -r requirements-dev.txt
+docker run -d --rm --name conductor-test-pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:16-alpine
+export CONDUCTOR_TEST_DATABASE_URL=postgresql://postgres:test@localhost:55432/postgres
+.venv/bin/pytest && node --test tests/js/*.test.js && .venv/bin/ruff check .
+```
+
+Design decisions are recorded in [`docs/decisions.md`](docs/decisions.md).
 
 Layout: `salt_conductor/` is the application (`views/` blueprints, `templates/`, `static/`),
 `salt/` holds the master-side integration, `demo/` the lab.
